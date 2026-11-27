@@ -79,3 +79,29 @@ def test_link_discover_and_review_candidates(browser, studio, tmp_path, monkeypa
         (path / "transcript.json").read_text(encoding="utf-8"))["words"]))[2]["text"]
     assert sentence in text                                           # real transcript line
     assert not browser.exceptions, browser.exceptions
+
+
+def test_edit_settings_render_and_list_campaign_clip(browser, studio, tmp_path):
+    from test_campaign_render import campaign_with_logo, probe, render_project
+    cid = campaign_with_logo()
+    path, _ = render_project(tmp_path, cid)
+    httpd = studio()
+    open_production(browser, httpd.base, cid)
+    browser.wait("document.querySelector('#prod-settings-form') !== null")
+    browser.evaluate("""(() => { const f = document.querySelector('#prod-settings-form');
+        f.elements['logo.position'].value = 'bottom-left';
+        f.elements['resolution'].value = '720x1280';
+        f.dispatchEvent(new Event('input', {bubbles: true})); })()""")
+    browser.evaluate("document.querySelector('#prod-settings-save').click()")
+    browser.wait("document.querySelector('#notice').textContent.includes('Edit settings saved')")
+    import campaign_render
+    assert campaign_render.load(cid)["settings"]["logo"]["position"] == "bottom-left"
+    browser.evaluate(f"document.querySelector('[data-cands=\"{path.name}\"]').open = true")
+    browser.evaluate(f"document.querySelector('[data-pick=\"{path.name}\"][value=\"1\"]').click()")
+    browser.evaluate(f"document.querySelector('[data-render=\"{path.name}\"]').click()")
+    browser.wait("document.querySelectorAll('.prod-clip').length === 1", timeout=120)
+    clip = next((path / "clips").glob("*.mp4"))
+    assert (probe(clip)["width"], probe(clip)["height"]) == (720, 1280)
+    assert "Clutch round" in browser.evaluate("document.querySelector('.prod-clip').textContent")
+    assert browser.evaluate("document.querySelector('.prod-clip img').naturalWidth") > 0
+    assert not browser.exceptions, browser.exceptions

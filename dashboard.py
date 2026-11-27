@@ -21,6 +21,7 @@ import automation
 import campaigns
 import campaign_requirements
 import campaign_production
+import campaign_render
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1388,6 +1389,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(ai_studio.overview())
             if parts == ["api", "storage"]:
                 return self.send_json(self.app.storage_overview())
+            if parts[:2] == ["api", "campaigns"] and len(parts) == 4 and parts[3] == "render-settings":
+                try:
+                    return self.send_json(campaign_render.load(parts[2]))
+                except campaigns.CampaignError as exc:
+                    return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) == 4 and parts[3] == "production":
                 try:
                     return self.send_json(campaign_production.state(
@@ -1897,7 +1903,12 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "discard":
                     return self.send_json(req.discard_draft(
                         parts[2], confirm=body.get("confirm") is True))
-            if len(parts) == 4 and parts[3] in ("associate", "videos", "discover"):
+            if len(parts) == 4 and parts[3] == "render-settings":
+                if body.get("reset") is True:
+                    return self.send_json(campaign_render.reset(parts[2]))
+                return self.send_json(campaign_render.save(parts[2], body.get("settings"),
+                                                           body.get("revision")))
+            if len(parts) == 4 and parts[3] in ("associate", "videos", "discover", "render"):
                 return self.campaign_production_post(parts[2], parts[3], body)
             if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":
                 return self.send_json(campaigns.remove_asset(
@@ -1944,6 +1955,20 @@ class Handler(BaseHTTPRequestHandler):
             app.events.add("created", f"New campaign video: {source}", state["id"])
             app.enqueue(state["id"], "prepare", reason="campaign-aware discovery")
             return self.send_json(projects.read_project(path), 201)
+        if action == "render":
+            project_id = str(body.get("project_id") or "")
+            path = projects.project_path(app.root, project_id)
+            state = projects.read_project(path)
+            if (state.get("campaign") or {}).get("id") != campaign_id:
+                raise campaigns.CampaignError("Link this project to the campaign first.")
+            pick = body.get("pick")
+            if not isinstance(pick, list) or not pick or any(
+                    isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in pick):
+                raise campaigns.CampaignError("Select at least one clip to render.")
+            campaign_render.render_plan(campaign_id)        # report a broken logo now
+            app.enqueue(project_id, "render", pick=",".join(str(n) for n in sorted(set(pick))),
+                        reason="campaign render")
+            return self.send_json(projects.read_project(path), 202)
         if action == "discover":
             project_id = str(body.get("project_id") or "")
             path = projects.project_path(app.root, project_id)

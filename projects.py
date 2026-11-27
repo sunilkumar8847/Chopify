@@ -415,6 +415,26 @@ def campaign_for(state):
         return None
 
 
+def campaign_render_args(plan, campaign, segment):
+    """render() arguments for a campaign clip (logo, text, size, metadata)."""
+    fit = segment.get("campaign") or {}
+    return {"logo": plan["logo"], "overlays": plan["overlays"], "size": plan["size"],
+            "extra_meta": {"campaign": {
+                "campaign_id": campaign["id"], "campaign_name": campaign["name"],
+                "requirements_source": campaign["source"],
+                "requirements_version": campaign["version"],
+                "requirements_digest": campaign["digest"],
+                "settings_digest": plan["digest"], "settings": plan["settings"],
+                "rendered_at": time.time(),
+                "candidate": {"start": segment.get("start"), "end": segment.get("end"),
+                              "title": segment.get("hook"), "score": segment.get("overall"),
+                              "relevance": fit.get("relevance"),
+                              "matched": fit.get("matched") or [],
+                              "unmet": fit.get("unmet") or [],
+                              "evidence": fit.get("evidence") or [],
+                              "explanation": fit.get("explanation")}}}}
+
+
 def read_project(path):
     return read_json(Path(path) / "project.json")
 
@@ -925,6 +945,22 @@ def _run_project(path, action, preview, pick, resume, progress):
             out.mkdir(exist_ok=True)
             brand = branding.load_brand(options["brand"]) if options["brand"] else None
             logo_identity = file_identity(brand["logo"]) if brand and brand["logo"] else None
+            # Phase 13: a project linked to a campaign renders with the campaign's
+            # edit & brand settings (aspect, resolution, logo, on-screen text).
+            campaign_plan = None
+            render_campaign = campaign_for(state) if state.get("campaign") else None
+            if render_campaign is not None:
+                import campaign_render
+                campaign_plan = campaign_render.render_plan(render_campaign["id"])
+                options = {**options, "aspect": campaign_plan["aspect"]}
+                print(f"Campaign render for '{render_campaign['name']}': "
+                      f"{campaign_plan['aspect']}"
+                      f"{' ' + 'x'.join(map(str, campaign_plan['size'])) if campaign_plan['size'] else ''}"
+                      f", logo {'on' if campaign_plan['logo'] else 'off'}, "
+                      f"{len(campaign_plan['overlays'])} text overlay(s).", flush=True)
+            campaign_key = ([campaign_plan["campaign_id"], campaign_plan["digest"],
+                             (campaign_plan["logo"] or {}).get("sha256")]
+                            if campaign_plan else None)
             render_from_sections = bool(
                 (state.get("source_meta") or {}).get("render_from_sections")
                 or data.get("render_from_sections"))
@@ -970,7 +1006,8 @@ def _run_project(path, action, preview, pick, resume, progress):
                 key = digest([segment, data["words"], file_identity(source),
                               options, brand, logo_identity, preview,
                               source_offset, section_key,
-                              hinglish.POLICY_VERSION, render_clips.RENDER_VERSION])
+                              hinglish.POLICY_VERSION, render_clips.RENDER_VERSION]
+                             + ([campaign_key] if campaign_key else []))
                 cached = state["renders"].get(key)
                 expected_suffixes = [".mp4", ".srt"] if preview else [".mp4", ".srt", ".png", ".meta.json"]
                 if resume and cached and all(Path(cached).with_suffix(ext).is_file() for ext in expected_suffixes):
@@ -1022,7 +1059,8 @@ def _run_project(path, action, preview, pick, resume, progress):
                                 segment, data["words"],
                                 file_identity(source), options, brand,
                                 logo_identity, preview, source_offset,
-                                section_key, hinglish.POLICY_VERSION, render_clips.RENDER_VERSION])
+                                section_key, hinglish.POLICY_VERSION, render_clips.RENDER_VERSION]
+                                + ([campaign_key] if campaign_key else []))
                         except (Exception, SystemExit) as exc:
                             failed_sections[group_index] = str(exc)
                             render_errors.append(
@@ -1037,7 +1075,9 @@ def _run_project(path, action, preview, pick, resume, progress):
                         do_tighten=options["tighten"], loudnorm=options["loudnorm"], preview=preview,
                         brand=brand, layout=options["layout"], centers=options["centers"],
                         caption=options["caption"], source_offset=source_offset,
-                        framing_mode=options["framing"])
+                        framing_mode=options["framing"],
+                        **(campaign_render_args(campaign_plan, render_campaign, segment)
+                           if campaign_plan else {}))
                 except (Exception, SystemExit) as exc:
                     if not render_from_sections:
                         raise

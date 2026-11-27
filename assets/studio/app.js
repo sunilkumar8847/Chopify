@@ -3749,3 +3749,120 @@ async function openProjectById(id) {
   $("#campaigns-view").hidden = true;
   await selectProject(id);
 }
+
+/* Phase 13: campaign edit & brand settings, rendering, rendered clips. */
+const renderState = { info: null, campaign: null, dirty: false };
+async function loadRenderSettings(force = false) {
+  const id = campaignState.current?.id;
+  if (!force && renderState.campaign === id && renderState.info) return renderState.info;
+  renderState.info = await api(`/api/campaigns/${id}/render-settings`);
+  renderState.campaign = id;
+  renderState.dirty = false;
+  return renderState.info;
+}
+function renderProductionLater(data) {
+  loadRenderSettings().then(renderSettingsPanel).catch((e) => prodError(e.message));
+  renderClipsPanel(data);
+  if (typeof renderHistoryPanel === "function") renderHistoryPanel(data);
+}
+function opt(values, current, labels = {}) {
+  return values.map((v) => `<option value="${v}" ${v === current ? "selected" : ""}>${escapeHTML(labels[v] || v)}</option>`).join("");
+}
+function renderSettingsPanel(info) {
+  const box = $("#prod-render-settings");
+  if (renderState.dirty && box.innerHTML) return;          // keep the user's edits
+  const s = info.settings;
+  const src = info.sources;
+  const from = (key) => (src[key] ? `<span class="hint" title="${escapeHTML(src[key])}">from the requirements</span>` : "");
+  box.innerHTML = `<h3>3. Edit &amp; brand</h3>
+    ${info.notes.length ? `<div class="req-banner">${info.notes.map((n) => `<p>${escapeHTML(n)}</p>`).join("")}</div>` : ""}
+    <form id="prod-settings-form" class="prod-grid" novalidate>
+      <label>Aspect ratio ${from("aspect")}<select name="aspect">${opt(["9:16", "16:9", "1:1"], s.aspect)}</select></label>
+      <label>Resolution ${from("resolution")}<input name="resolution" value="${escapeHTML(s.resolution || "")}" placeholder="standard (1080x1920 for 9:16)" /></label>
+      <label>Logo ${from("logo")}<select name="logo.enabled">${opt(["on", "off"], s.logo.enabled ? "on" : "off")}</select></label>
+      <label>Logo position ${from("logo.position")}<select name="logo.position">${opt(["top-left", "top-right", "top-center", "bottom-left", "bottom-right", "bottom-center"], s.logo.position)}</select></label>
+      <label>Logo width (% of frame)<input name="logo.width_pct" type="number" min="5" max="40" value="${s.logo.width_pct}" /></label>
+      <label>Logo margin (%)<input name="logo.margin_pct" type="number" min="0" max="15" value="${s.logo.margin_pct}" /></label>
+      <label>Logo shown ${from("logo.timing")}<select name="logo.timing">${opt(["whole", "start", "end"], s.logo.timing, { whole: "whole clip", start: "first seconds", end: "last seconds" })}</select></label>
+      <label>Logo seconds<input name="logo.seconds" type="number" min="1" max="120" value="${s.logo.seconds}" /></label>
+      <label>Logo opacity (%)<input name="logo.opacity" type="number" min="10" max="100" value="${s.logo.opacity}" /></label>
+      <label>Hashtags go in ${from("text.hashtags_in")}<select name="text.hashtags_in">${opt(["description", "video"], s.text.hashtags_in, { description: "post description", video: "the video (on screen)" })}</select></label>
+      <label>Mentions go in ${from("text.mentions_in")}<select name="text.mentions_in">${opt(["description", "video"], s.text.mentions_in, { description: "post description", video: "the video (on screen)" })}</select></label>
+      <label>On-screen text (whole clip)<input name="text.banner" maxlength="200" value="${escapeHTML(s.text.banner)}" placeholder="${escapeHTML(info.required_text.join(" "))}" /></label>
+      <label>On-screen text position<select name="text.banner_position">${opt(["top", "bottom"], s.text.banner_position)}</select></label>
+      <label>Intro text<input name="text.intro_text" maxlength="200" value="${escapeHTML(s.text.intro_text)}" /></label>
+      <label>Intro seconds<input name="text.intro_seconds" type="number" min="1" max="15" value="${s.text.intro_seconds}" /></label>
+      <label>Outro text<input name="text.outro_text" maxlength="200" value="${escapeHTML(s.text.outro_text)}" /></label>
+      <label>Outro seconds<input name="text.outro_seconds" type="number" min="1" max="15" value="${s.text.outro_seconds}" /></label>
+    </form>
+    <div class="campaign-actions">
+      <button type="button" id="prod-settings-save" class="primary">Save edit settings</button>
+      <button type="button" id="prod-settings-reset">Use the requirements' defaults</button>
+      <span class="hint">${info.saved ? "Your saved settings" : "Derived from the requirements"} · captions use the project's caption style · Roman Hinglish captions are kept.</span>
+    </div>`;
+}
+function settingsFromForm() {
+  const form = $("#prod-settings-form");
+  const v = (name) => form.elements[name].value;
+  const n = (name) => Number(v(name));
+  return {
+    aspect: v("aspect"), resolution: v("resolution").trim() || null,
+    logo: { enabled: v("logo.enabled") === "on", position: v("logo.position"), width_pct: n("logo.width_pct"),
+      margin_pct: n("logo.margin_pct"), timing: v("logo.timing"), seconds: n("logo.seconds"), opacity: n("logo.opacity") },
+    text: { hashtags_in: v("text.hashtags_in"), mentions_in: v("text.mentions_in"), banner: v("text.banner"),
+      banner_position: v("text.banner_position"), intro_text: v("text.intro_text"), intro_seconds: n("text.intro_seconds"),
+      outro_text: v("text.outro_text"), outro_seconds: n("text.outro_seconds") },
+  };
+}
+$("#prod-render-settings").addEventListener("input", () => { renderState.dirty = true; });
+function clipPoster(p, clip) {
+  return `/media/${p.id}/clips/${encodeURIComponent(clip.name.replace(/\.mp4$/, ".png"))}`;
+}
+function renderClipsPanel(data) {
+  const clips = data.projects.flatMap((p) => p.clips.map((clip) => ({ p, clip })));
+  $("#prod-clips").innerHTML = `<h3>Campaign clips (${clips.length})</h3>` + (clips.length
+    ? clips.sort((a, b) => b.clip.modified - a.clip.modified).map(({ p, clip }) => {
+      const c = clip.campaign || {};
+      const url = `/media/${p.id}/clips/${encodeURIComponent(clip.name)}`;
+      return `<div class="prod-clip" data-clip="${p.id}/${escapeHTML(clip.name)}">
+        <div class="prod-clip-head"><img src="${clipPoster(p, clip)}" alt="" loading="lazy" />
+          <div class="prod-clip-body"><strong>${escapeHTML(c.candidate?.title || clip.title || clip.name)}</strong>
+            <p class="hint">${escapeHTML(p.title || p.id)} · ${clip.duration != null ? `${Number(clip.duration).toFixed(1)} s` : ""} · ${formatSize(clip.size)} · rendered ${new Date((c.rendered_at || clip.modified) * 1000).toLocaleString()}
+              · ${escapeHTML(c.settings?.aspect || "")}${c.settings?.logo?.enabled ? " · logo" : ""}</p>
+            <p><a href="${url}" target="_blank" rel="noopener">Watch clip</a> · <span class="hint">${escapeHTML(clip.name)}</span></p>
+            ${typeof clipExtraHTML === "function" ? clipExtraHTML(data, p, clip) : ""}
+          </div></div></div>`;
+    }).join("")
+    : '<p class="muted">No campaign clips yet. Select candidates above and press "Render selected for this campaign".</p>');
+}
+async function productionClick(event) {
+  const id = campaignState.current.id;
+  const render = event.target.closest("[data-render]");
+  if (render) {
+    const pick = [...(prodState.selected[render.dataset.render] || [])];
+    if (!pick.length) return prodError("Tick the candidates to render first.");
+    if (renderState.dirty) return prodError("Save the edit settings first.");
+    await api(`/api/campaigns/${id}/render`, { project_id: render.dataset.render, pick });
+    notice(`Rendering ${pick.length} campaign clip(s).`);
+    prodState.selected[render.dataset.render] = new Set();
+    await loadProduction();
+    return;
+  }
+  if (event.target.closest("#prod-settings-save")) {
+    const info = await api(`/api/campaigns/${id}/render-settings`, { settings: settingsFromForm(), revision: renderState.info.revision });
+    renderState.info = info;
+    renderState.dirty = false;
+    renderSettingsPanel(info);
+    notice("Edit settings saved. New renders use them; existing clips are not changed.");
+    return;
+  }
+  if (event.target.closest("#prod-settings-reset")) {
+    const ok = await askDialog({ title: "Use the requirements' defaults?", body: "Your saved edit settings are replaced by the settings derived from the campaign requirements (a copy of the old ones is kept).", confirmText: "Use defaults" });
+    if (!ok) return;
+    renderState.info = await api(`/api/campaigns/${id}/render-settings`, { reset: true });
+    renderState.dirty = false;
+    renderSettingsPanel(renderState.info);
+    return;
+  }
+  if (typeof productionClickLater === "function") await productionClickLater(event);
+}

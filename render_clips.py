@@ -447,6 +447,93 @@ def ass_escape(s):
     return s.replace("\\", "").replace("{", "(").replace("}", ")")
 
 
+# ---------------------------------------------------------------- Phase 13
+# Campaign branding: a logo placed by position/margin with its aspect ratio and
+# transparency kept, and on-screen text (banner, intro, outro) as extra ASS
+# events in the caption file. Only used when render() receives ``logo`` or
+# ``overlays``; every other render is unchanged.
+LOGO_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "top-center",
+                  "bottom-center")
+
+
+def read_image_size(path):
+    """(width, height) of an image file (any path, including non-ASCII)."""
+    import cv2
+    import numpy as np
+    data = np.fromfile(str(path), dtype=np.uint8)
+    image = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size else None
+    if image is None:
+        raise ValueError(f"The logo image could not be read: {Path(path).name}")
+    return int(image.shape[1]), int(image.shape[0])
+
+
+def logo_box(tw, th, image_w, image_h, position="top-right", width_pct=18, margin_pct=4,
+             aspect="9:16"):
+    """(w, h, x, y) for a logo: aspect ratio kept, never stretched, always inside
+    the frame and clear of the platform's top bar and bottom UI on 9:16."""
+    if position not in LOGO_POSITIONS:
+        raise ValueError("Unknown logo position.")
+    if image_w <= 0 or image_h <= 0:
+        raise ValueError("The logo has no size.")
+    w = max(8, round(tw * float(width_pct) / 100))
+    h = max(8, round(w * image_h / image_w))
+    if h > th * 0.3:                                   # a tall logo: limit its height
+        h = round(th * 0.3)
+        w = max(8, round(h * image_w / image_h))
+    w, h = min(w, tw), min(h, th)
+    margin = round(min(tw, th) * float(margin_pct) / 100)
+    safe = SAFE_AREAS.get(aspect) or {}
+    top = max(margin, round(th * safe.get("top", 0) * 0.5))
+    bottom = max(margin, round(th * safe.get("bottom", 0) * 0.5))
+    x = {"left": margin, "right": tw - w - margin, "center": (tw - w) // 2}[position.split("-")[1]]
+    y = top if position.startswith("top") else th - h - bottom
+    return w, h, max(0, min(tw - w, x)), max(0, min(th - h, y))
+
+
+def add_overlays(path, overlays, tw, th, duration, font, side, caption_margin, font_size,
+                 logo_area=None):
+    """Append campaign text events (banner / intro / outro) to an ASS file."""
+    if not overlays:
+        return []
+    banner_size = max(16, round(th * 0.032))
+    card_size = max(20, round(th * 0.05))
+    top_margin = round(th * (SAFE_AREAS.get("9:16", {}).get("top", 0.1) * 0.6))
+    if logo_area and logo_area[1] < th / 2:            # logo at the top: banner below it
+        top_margin = max(top_margin, logo_area[1] + logo_area[3] + round(th * 0.015))
+    styles = (
+        f"Style: Banner,{font},{banner_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,3,1,8,{side},{side},{top_margin},1\n"
+        f"Style: BannerLow,{font},{banner_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,3,1,2,{side},{side},"
+        f"{caption_margin + round(font_size * 2.8)},1\n"
+        f"Style: Card,{font},{card_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&HA0000000,"
+        f"-1,0,0,0,100,100,0,0,3,4,0,5,{side},{side},0,1\n")
+    text = Path(path).read_text(encoding="utf-8")
+    marker = "\n\n[Events]\n"
+    if marker not in text:
+        raise ValueError("Caption file has no events section.")
+    text = text.replace(marker, "\n" + styles.rstrip("\n") + marker, 1)
+    events, placed = [], []
+    for item in overlays:
+        words = " ".join(str(item.get("text") or "").split())
+        if not words:
+            continue
+        start = float(item.get("start") or 0)
+        start = max(0.0, duration + start) if start < 0 else min(start, duration)
+        end = item.get("end")
+        end = duration if end is None else min(float(end), duration)
+        if end <= start:
+            continue
+        style = {"banner": "Banner" if item.get("position") != "bottom" else "BannerLow"}.get(
+            item.get("kind"), "Card")
+        events.append(f"Dialogue: 2,{ass_time(start)},{ass_time(end)},{style},,0,0,0,,"
+                      f"{ass_escape(words)}")
+        placed.append({"kind": item.get("kind"), "text": words, "start": round(start, 2),
+                       "end": round(end, 2), "style": style})
+    Path(path).write_text(text.rstrip("\n") + "\n" + "\n".join(events) + "\n", encoding="utf-8")
+    return placed
+
+
 def build_ass(words, clip_start, clip_end, path, tw, th, font_size, margin_v,
               style_name=DEFAULT_STYLE, brand=None, caption=None, margin_lr=80,
               max_chars=None):
@@ -525,7 +612,7 @@ def build_ass(words, clip_start, clip_end, path, tw, th, font_size, margin_v,
     Path(path).write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
-def write_meta(seg, out_path, render_info=None):
+def write_meta(seg, out_path, render_info=None, extra=None):
     """Deterministic ready-to-post metadata saved as <clip>.meta.json."""
     hook = str(seg.get("hook", "clip")).replace("-", " ").strip()
     title = hook[:1].upper() + hook[1:]     # keep "GTA", names, etc.
@@ -540,6 +627,8 @@ def write_meta(seg, out_path, render_info=None):
     }
     if render_info:
         meta["render"] = render_info
+    if extra:
+        meta.update(extra)
     Path(out_path).with_suffix(".meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return Path(out_path).with_suffix(".meta.json")
@@ -833,7 +922,8 @@ def _facecam_graph(src_label, out_label, W, H, tw, th, cam):
 def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAULT_STYLE,
            do_tighten=False, loudnorm=False, preview=False, brand=None,
            layout="single", centers=(0.25, 0.75), caption=None,
-           source_offset=0.0, framing_mode="auto"):
+           source_offset=0.0, framing_mode="auto", logo=None, overlays=None, size=None,
+           extra_meta=None):
     import framing
     import hinglish
     from captions import write_srt
@@ -867,6 +957,12 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         margin_v = max(10, round(margin_v * scale))
     else:
         tw, th = full_w, full_h
+    if size and not preview:
+        # Campaign resolution (same aspect ratio): captions scale with the height.
+        tw, th = int(size[0]), int(size[1])
+        scale = th / float(full_h)
+        font_size = max(12, round(font_size * scale))
+        margin_v = max(10, round(margin_v * scale))
     start = float(seg["start"])
     end = float(seg["end"])
     dur = end - start
@@ -922,6 +1018,13 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     build_ass(cap_words, start, start + dur, out_dir / ass_name,
               tw, th, font_size, margin_v, style, brand, caption, margin_lr=side,
               max_chars=max_chars)
+    logo_area = None
+    if logo:
+        image_w, image_h = read_image_size(logo["path"])
+        logo_area = logo_box(tw, th, image_w, image_h, logo.get("position", "top-right"),
+                             logo.get("width_pct", 18), logo.get("margin_pct", 4), aspect)
+    placed = add_overlays(out_dir / ass_name, overlays, tw, th, dur, resolved["font"], side,
+                          margin_v, font_size, logo_area)
 
     # ---- picture graph -> [base]
     if mode == "split":
@@ -980,7 +1083,22 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     except OSError:
         pass
     inputs = ["-ss", f"{local_start:.3f}", "-i", str(render_src)]
-    if brand and brand.get("logo"):
+    logo_info = None
+    if logo_area:
+        w, h, x, y = logo_area
+        timing, seconds = logo.get("timing", "whole"), float(logo.get("seconds", 5))
+        window = (None if timing == "whole" else (0.0, min(dur, seconds)) if timing == "start"
+                  else (max(0.0, dur - seconds), dur))
+        enable = f":enable='between(t,{window[0]:.3f},{window[1]:.3f})'" if window else ""
+        alpha = int(logo.get("opacity", 100))
+        fade = f",colorchannelmixer=aa={alpha / 100:.2f}" if alpha < 100 else ""
+        inputs += ["-i", str(logo["path"])]
+        graph += (f"[captioned];[1:v]format=rgba,scale={w}:{h}:flags=lanczos{fade}[logo];"
+                  f"[captioned][logo]overlay={x}:{y}:eof_action=repeat{enable},setsar=1[v]")
+        logo_info = {"x": x, "y": y, "w": w, "h": h, "position": logo.get("position"),
+                     "timing": timing, "window": window, "opacity": alpha,
+                     "sha256": logo.get("sha256")}
+    elif brand and brand.get("logo"):
         width = max(20, round(brand["logo_width"] * tw / 1920))
         inputs += ["-i", brand["logo"]]
         graph += (f"[captioned];[1:v]scale={width}:-1[logo];"
@@ -1007,14 +1125,23 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     cmd = head + video_codec_args(encoder, quality) + tail
     print(">", " ".join(cmd), flush=True)
     try:
-        subprocess.run(cmd, check=True, cwd=str(out_dir))
-    except subprocess.CalledProcessError:
-        if encoder != "nvenc":
-            raise
-        print("  Hardware encoder failed; encoding with libx264 instead.", flush=True)
-        encoder = "x264"
-        cmd = head + video_codec_args(encoder, quality) + tail
-        subprocess.run(cmd, check=True, cwd=str(out_dir))
+        try:
+            subprocess.run(cmd, check=True, cwd=str(out_dir))
+        except subprocess.CalledProcessError:
+            if encoder != "nvenc":
+                raise
+            print("  Hardware encoder failed; encoding with libx264 instead.", flush=True)
+            encoder = "x264"
+            cmd = head + video_codec_args(encoder, quality) + tail
+            subprocess.run(cmd, check=True, cwd=str(out_dir))
+    except BaseException:
+        # Failed or cancelled: never leave a half-written clip behind.
+        for leftover in (out, out_dir / ass_name, out_dir / cmd_name):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+        raise
     write_srt(cap_words, start, start + dur, out.with_suffix(".srt"),
               group_size=resolved["words_per_cue"], max_chars=max_chars)
 
@@ -1034,6 +1161,11 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         has_audio = probe_media(render_src)["has_audio"]
     check = verify_output(out, tw, th, dur, expect_audio=has_audio)
     if check["ok"] is False:
+        for leftover in (out, out.with_suffix(".srt")):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
         raise ValueError(f"Rendered clip failed its check: {'; '.join(check['problems'])}")
     os.replace(out, final_out)
     partial_srt = out.with_suffix(".srt")
@@ -1062,7 +1194,9 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         "caption_style": style,
         "encoder": encoder,
     }
-    meta_path = write_meta(seg, out, render_info)
+    if logo_info or placed:
+        render_info.update(logo=logo_info, overlays=placed, size=[tw, th], aspect=aspect)
+    meta_path = write_meta(seg, out, render_info, extra_meta)
 
     print(f"SAVED {out}  ({aspect} {tw}x{th}, {label})  "
           f"+ poster {poster.name} + {meta_path.name}", flush=True)

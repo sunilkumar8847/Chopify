@@ -81,3 +81,53 @@ campaign**.
 | POST | `/api/campaigns/<id>/associate` | `{project_id, link: true/false}` |
 | POST | `/api/campaigns/<id>/videos` | `{source}`: new project linked to the campaign, discovery queued |
 | POST | `/api/campaigns/<id>/discover` | `{project_id}`: queue campaign-aware discovery |
+
+## Phase 13: editing and branding
+
+The **Edit & brand** panel on the Production tab holds the campaign's render
+settings. They are derived from the requirements and can be adjusted; saved
+settings are stored per campaign (`production/render.json`, revision
+protected; *Use the requirements' defaults* keeps a copy of the old file).
+
+| Setting | Derived from | Default when not specified |
+|---|---|---|
+| Aspect ratio | `editing.aspect_ratio` (9:16, 16:9, 1:1) | 9:16 |
+| Resolution | `editing.resolution` (must match the aspect ratio) | 1080x1920 / 1920x1080 / 1080x1080 |
+| Logo on/off | the campaign's logo file (+ `editing.logo`) | on when a logo is uploaded |
+| Logo position | `editing.logo_position` ("top left corner", ...) | top-right |
+| Logo timing | `editing.logo_duration` (whole clip, or first N seconds) | whole clip |
+| Logo size, margin, opacity | - | 18 % of the width, 4 % margin, 100 % |
+| Hashtags / mentions | `publication.hashtags/mentions`: burned in only when the requirement says "on screen", "in the video", "overlay", ... | post description |
+| On-screen text, intro, outro | user configuration (`editing.intro_outro` is shown, never guessed) | none |
+
+Rendering is the existing pipeline (`projects.run_project` →
+`render_clips.render`). A project linked to a campaign renders with:
+
+* the campaign's aspect ratio and resolution (captions scale with the
+  height; captions keep the project's caption style and Roman Hinglish
+  policy);
+* the logo scaled to the chosen width with its **aspect ratio and
+  transparency kept** (never stretched, tall logos limited to 30 % of the
+  height), placed inside the frame and clear of the 9:16 top bar and bottom
+  UI, shown for the whole clip or only the first/last seconds
+  (`enable=between(t,…)`);
+* on-screen text as extra events in the caption (ASS) file: a banner below a
+  top logo (or above the captions), and intro/outro cards. Text is escaped
+  for ASS; Unicode is kept.
+
+The campaign settings and the logo's hash are part of the render cache key,
+so changing them renders new files and never overwrites earlier clips. Each
+campaign clip's `<clip>.meta.json` records the campaign, settings, candidate
+(requirements matched, evidence) and the exact logo box and text overlays.
+Encodes go to a `_partial-` file; a failed, cancelled or unverifiable
+encode removes it, and the original media is never touched. A broken or
+missing logo stops the render with a clear message instead of silently
+leaving the logo out.
+
+### API
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/campaigns/<id>/render-settings` | settings, derived defaults, notes, sources |
+| POST | `/api/campaigns/<id>/render-settings` | `{settings, revision}` or `{reset: true}` |
+| POST | `/api/campaigns/<id>/render` | `{project_id, pick: [1, 3]}`: render candidates |

@@ -23,6 +23,7 @@
       <button id="open-dashboard" class="wide rail-dashboard">
         ▤ Dashboard <span id="dash-badge" class="dash-badge" hidden></span>
       </button>
+      <button id="open-campaigns" class="wide rail-dashboard">◎ Campaigns</button>
       <div class="rail-heading">
         YOUR PROJECTS <span id="project-count">0</span>
       </div>
@@ -43,6 +44,98 @@
       </header>
       <div id="connection-banner" class="connection-banner" role="alert" hidden></div>
       <div id="notice" role="status" aria-live="polite" hidden></div>
+      <section id="campaigns-view" class="view" hidden>
+        <div class="dash-head">
+          <div>
+            <span class="eyebrow">CAMPAIGN WORKSPACE</span>
+            <h1 class="dash-title">Campaigns, <em>in one place.</em></h1>
+            <p class="muted">
+              Keep each clipping campaign's brief, permitted sources, logo and
+              reference files together. Profiles are stored on this computer,
+              outside the repository, and never change your videos.
+            </p>
+          </div>
+        </div>
+        <div class="campaign-layout">
+          <aside class="panel campaign-list-panel" aria-label="Campaign profiles">
+            <div class="panel-title"><h2>Profiles</h2><span id="campaign-count">0</span></div>
+            <button id="campaign-new" type="button" class="primary wide">＋ New campaign</button>
+            <nav id="campaign-list" class="campaign-list"><p class="muted">No campaigns yet.</p></nav>
+          </aside>
+          <div class="campaign-main">
+            <p id="campaign-empty" class="panel muted">
+              Create a campaign, or choose one on the left.
+            </p>
+            <form id="campaign-form" class="panel campaign-form" novalidate hidden>
+              <div class="panel-title">
+                <h2 id="campaign-form-title">Campaign</h2>
+                <span id="campaign-meta"></span>
+              </div>
+              <label for="cf-name">Campaign name</label>
+              <input id="cf-name" name="name" maxlength="120" />
+              <label for="cf-url">Campaign URL</label>
+              <input id="cf-url" name="url" type="url" placeholder="https://" />
+              <fieldset class="campaign-platforms">
+                <legend>Platforms</legend>
+                <label><input type="checkbox" name="platform" value="youtube" /> YouTube</label>
+                <label><input type="checkbox" name="platform" value="tiktok" /> TikTok</label>
+                <label><input type="checkbox" name="platform" value="instagram" /> Instagram</label>
+                <label><input type="checkbox" name="platform" value="x" /> X</label>
+              </fieldset>
+              <label for="cf-brief">Original campaign brief</label>
+              <textarea id="cf-brief" name="brief" rows="14" spellcheck="false"
+                placeholder="Paste the complete campaign instructions here. They are stored exactly as pasted."></textarea>
+              <div class="campaign-two">
+                <div>
+                  <label for="cf-source-urls">Permitted source URLs (one per line)</label>
+                  <textarea id="cf-source-urls" name="source_urls" rows="4" spellcheck="false"></textarea>
+                </div>
+                <div>
+                  <label for="cf-channels">Permitted channel names (one per line)</label>
+                  <textarea id="cf-channels" name="channels" rows="4" spellcheck="false"></textarea>
+                </div>
+              </div>
+              <div class="campaign-two">
+                <div>
+                  <label for="cf-mentions">Required mentions</label>
+                  <input id="cf-mentions" name="mentions" placeholder="@account @partner" />
+                </div>
+                <div>
+                  <label for="cf-hashtags">Required hashtags</label>
+                  <input id="cf-hashtags" name="hashtags" placeholder="#tag #another" />
+                </div>
+              </div>
+              <label for="cf-caption">Post caption template</label>
+              <textarea id="cf-caption" name="caption_template" rows="3"></textarea>
+              <label for="cf-notes">Notes</label>
+              <textarea id="cf-notes" name="notes" rows="4"></textarea>
+
+              <div class="campaign-assets">
+                <h3>Logo</h3>
+                <p class="hint">PNG with a transparent background is best. Also JPG, WebP, GIF or BMP, up to 10 MB.</p>
+                <div id="campaign-logo" class="campaign-logo"></div>
+                <label class="file-button">Choose logo…
+                  <input id="cf-logo-file" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp" hidden />
+                </label>
+                <h3>Reference files</h3>
+                <p class="hint">Images, videos, PDFs, documents, audio or ZIP files. Chopify stores a copy; your original files are never changed.</p>
+                <ul id="campaign-files" class="campaign-files"></ul>
+                <label class="file-button">Add reference files…
+                  <input id="cf-ref-files" type="file" multiple hidden />
+                </label>
+                <p id="campaign-upload-status" class="hint" aria-live="polite"></p>
+              </div>
+              <p id="campaign-error" class="error" role="alert" hidden></p>
+              <div class="campaign-actions">
+                <button id="campaign-save" type="submit" class="primary">Save campaign</button>
+                <button id="campaign-duplicate" type="button">Duplicate</button>
+                <button id="campaign-remove" type="button" class="danger">Remove…</button>
+                <span id="campaign-dirty" class="hint" hidden>Unsaved changes</span>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
       <section id="dashboard-view" class="view" hidden>
         <div class="dash-head">
           <div>

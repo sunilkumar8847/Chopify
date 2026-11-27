@@ -18,6 +18,7 @@ import webbrowser
 
 import applog
 import automation
+import campaigns
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1385,6 +1386,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(ai_studio.overview())
             if parts == ["api", "storage"]:
                 return self.send_json(self.app.storage_overview())
+            if parts[:2] == ["api", "campaigns"] and len(parts) in (2, 3):
+                try:
+                    if len(parts) == 2:
+                        return self.send_json({"campaigns": campaigns.list_campaigns(),
+                                               "platforms": list(campaigns.PLATFORMS),
+                                               "types": sorted(campaigns.TYPES)})
+                    return self.send_json(campaigns.load(parts[2]))
+                except campaigns.CampaignError as exc:
+                    return self.send_json({"error": str(exc)}, 404)
+            if parts[0] == "campaign-asset" and len(parts) == 3:
+                try:
+                    file, _record = campaigns.asset_path(parts[1], parts[2])
+                except campaigns.CampaignError as exc:
+                    return self.send_json({"error": str(exc)}, 404)
+                return self.send_file(file)
             if len(parts) == 4 and parts[:2] == ["api", "storage"] and parts[3] == "plan":
                 plan = self.app.storage_plan(parts[2])
                 return self.send_json({k: v for k, v in plan.items() if k not in {"totals"}})
@@ -1532,6 +1548,9 @@ class Handler(BaseHTTPRequestHandler):
         if (not self.valid_host() or (origin is not None and origin != expected)
                 or not secrets.compare_digest(self.headers.get("X-Chopify-Token", ""), self.app.token)):
             return self.send_json({"error": "Request rejected. Reload Studio and retry."}, 403)
+        route = unquote(urlsplit(self.path).path).strip("/").split("/")
+        if len(route) == 4 and route[:2] == ["api", "campaigns"] and route[3] == "upload":
+            return self.campaign_upload(route[2])
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 10_000_000:
@@ -1546,6 +1565,8 @@ class Handler(BaseHTTPRequestHandler):
                                                     self.app.youtube_data()))
             if parts[:2] == ["api", "automation"]:
                 return self.automation_post(parts, body)
+            if parts[:2] == ["api", "campaigns"]:
+                return self.campaign_post(parts, body)
             if parts in (["api", "discover", "add"], ["api", "discover", "remove"]):
                 finder = self.app.discovery()
                 try:
@@ -1820,6 +1841,55 @@ class Handler(BaseHTTPRequestHandler):
         except (youtube_auth.AuthError, youtube_upload.UploadError, ValueError,
                 KeyError, TypeError, OSError) as exc:
             return self.send_json({"error": str(exc)}, 400)
+
+    def campaign_post(self, parts, body):
+        """Campaign profiles (Phase 10): create, save, duplicate, remove."""
+        try:
+            if parts == ["api", "campaigns"]:
+                data = campaigns.create(body.get("fields") or {})
+                applog.info("campaign.create", "Campaign created", campaign=data["id"])
+                return self.send_json(data, 201)
+            if len(parts) == 4 and parts[3] == "save":
+                return self.send_json(campaigns.update(parts[2], body.get("fields") or {},
+                                                       body.get("revision")))
+            if len(parts) == 4 and parts[3] == "duplicate":
+                data = campaigns.duplicate(parts[2])
+                applog.info("campaign.duplicate", "Campaign duplicated",
+                            campaign=parts[2], copy=data["id"])
+                return self.send_json(data, 201)
+            if len(parts) == 4 and parts[3] == "remove":
+                result = campaigns.remove(parts[2], confirm=body.get("confirm") is True)
+                applog.info("campaign.remove", "Campaign removed", campaign=parts[2])
+                return self.send_json(result)
+            if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":
+                return self.send_json(campaigns.remove_asset(
+                    parts[2], parts[4], confirm=body.get("confirm") is True))
+        except campaigns.Conflict as exc:
+            return self.send_json({"error": str(exc), "conflict": True}, 409)
+        except campaigns.CampaignError as exc:
+            return self.send_json({"error": str(exc)}, 400)
+        return self.send_json({"error": "Not found."}, 404)
+
+    def campaign_upload(self, campaign_id):
+        """Raw file body (not JSON), streamed into the campaign's own folder."""
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length > max(limit for _kind, _mime, limit in campaigns.TYPES.values()):
+            self.close_connection = True
+            return self.send_json({"error": "That file is larger than any accepted size."}, 413)
+        try:
+            data, record = campaigns.add_asset(
+                campaign_id, query.get("name", ["file"])[0], self.rfile, length,
+                role=query.get("role", ["reference"])[0])
+        except campaigns.CampaignError as exc:
+            self.close_connection = True       # the unread body must not be parsed later
+            return self.send_json({"error": str(exc)}, 400)
+        applog.info("campaign.asset", "Campaign file added", campaign=campaign_id,
+                    asset=record["id"], kind=record["kind"], size=record["size"])
+        return self.send_json({"campaign": data, "asset": record}, 201)
 
     def send_file(self, path):
         if not path.is_file():

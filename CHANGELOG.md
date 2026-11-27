@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Campaign workspace (Phase 10)
+- `campaigns.py`: campaign profiles (name, URL, platforms YouTube/TikTok/
+  Instagram/X, the original brief stored exactly as pasted, permitted source
+  URLs and channels, required mentions and hashtags, caption template,
+  notes), each with a stable id (`cmp_...`) and its own folder in Chopify's
+  configuration folder (`%APPDATA%\Chopify\campaigns` or
+  `$CHOPIFY_CONFIG/campaigns`), never in the repository. Saves are atomic and
+  carry a revision; a stale save is refused (HTTP 409) instead of
+  overwriting newer changes. A `structured` field is reserved for later
+  phases.
+- Logo (PNG/JPG/WebP/GIF/BMP, up to 10 MB; transparency detected for PNG)
+  and reference files (images, videos, PDF, documents, audio, ZIP) are
+  stored as copies after extension and content-signature checks with
+  per-kind size limits. Removing a file, duplicating a campaign (with its
+  own copies of every file) and removing a campaign (confirmed by typing its
+  name; links are removed as links only) never touch files outside
+  Chopify's campaign storage.
+- Studio: a **Campaigns** screen with a profile list, editor, logo preview on
+  a transparency checkerboard, file list with previews, sizes and removal.
+  No change to clipping, rendering, publishing, downloading or live
+  clipping.
+
 ### Story-based clip mode; Auto-publish category fix; caption fix
 - `story.py`: clip mode "story" (default for new projects; "auto" scoring
   kept and still used by existing projects). The AI judge reads the whole

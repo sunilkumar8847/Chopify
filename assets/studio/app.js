@@ -532,6 +532,7 @@ async function selectProject(id) {
   state.pendingPreview = null;
   $("#new-view").hidden = true;
   $("#dashboard-view").hidden = true;
+  $("#campaigns-view").hidden = true;
   state.view = "project";
   if (location.hash) history.replaceState(null, "", location.pathname);
   $("#project-view").hidden = false;
@@ -1031,6 +1032,7 @@ $("#new-project").addEventListener("click", () => {
   $("#new-view").hidden = false;
   $("#project-view").hidden = true;
   $("#dashboard-view").hidden = true;
+  $("#campaigns-view").hidden = true;
   $("#sources").focus();
   refreshProjects().catch((e) => notice(e.message, true));
 });
@@ -1523,6 +1525,7 @@ safe(async () => {
   await config();
   await refreshProjects();
   if (location.hash === "#dashboard") await showDashboard();
+  else if (location.hash.startsWith("#campaigns")) await showCampaigns();
 })();
 
 /* ------------------------------------------------------------------ YouTube
@@ -1948,6 +1951,7 @@ async function showDashboard() {
   $("#new-view").hidden = true;
   $("#project-view").hidden = true;
   $("#dashboard-view").hidden = false;
+  $("#campaigns-view").hidden = true;
   await loadOverview();
   await refreshProjects();
 }
@@ -2793,3 +2797,320 @@ document.addEventListener(
     }
   }),
 );
+
+/* --------------------------------------------------------------- Campaigns
+   Phase 10: campaign profiles and their files. Profiles live in Chopify's
+   user configuration folder; uploads are copies, the originals are never
+   touched. Nothing here changes clipping, rendering or publishing yet. */
+const campaignState = { list: [], current: null, dirty: false, types: [] };
+
+async function showCampaigns(id = null) {
+  if (!location.hash.startsWith("#campaigns")) history.replaceState(null, "", "#campaigns");
+  state.view = "campaigns";
+  state.id = null;
+  $("#new-view").hidden = true;
+  $("#project-view").hidden = true;
+  $("#dashboard-view").hidden = true;
+  $("#campaigns-view").hidden = false;
+  await loadCampaignList();
+  const wanted = id || location.hash.split("/")[1] || campaignState.current?.id;
+  if (wanted && campaignState.list.some((c) => c.id === wanted)) await openCampaign(wanted);
+  else showCampaignForm(null);
+}
+$("#open-campaigns").addEventListener("click", safe(() => showCampaigns()));
+
+async function loadCampaignList() {
+  const data = await api("/api/campaigns");
+  campaignState.list = data.campaigns;
+  campaignState.types = data.types;
+  $("#campaign-count").textContent = String(data.campaigns.length);
+  renderCampaignList();
+}
+function renderCampaignList() {
+  const nav = $("#campaign-list");
+  if (!campaignState.list.length) {
+    nav.innerHTML = '<p class="muted">No campaigns yet.</p>';
+    return;
+  }
+  nav.innerHTML = campaignState.list
+    .map((c) => {
+      if (c.error)
+        return `<p class="error">A campaign folder could not be read (${escapeHTML(c.id)}): ${escapeHTML(c.error)}</p>`;
+      const icon = c.logo
+        ? `<img src="/campaign-asset/${c.id}/${c.logo}" alt="" />`
+        : '<span class="campaign-dot"></span>';
+      const current = campaignState.current?.id === c.id;
+      return `<button type="button" class="campaign-item" data-campaign="${c.id}" aria-current="${current}">
+        ${icon}<span>${escapeHTML(c.name)}<small>${c.platforms.map(platformLabel).join(" · ") || "No platform"} · ${c.assets} file(s)</small></span></button>`;
+    })
+    .join("");
+}
+function platformLabel(p) {
+  return { youtube: "YouTube", tiktok: "TikTok", instagram: "Instagram", x: "X" }[p] || p;
+}
+async function confirmLeaveCampaign() {
+  if (!campaignState.dirty) return true;
+  return Boolean(
+    await askDialog({
+      title: "Discard unsaved changes?",
+      body: "This campaign has changes that are not saved yet.",
+      confirmText: "Discard changes",
+      danger: true,
+    }),
+  );
+}
+$("#campaign-list").addEventListener(
+  "click",
+  safe(async (event) => {
+    const item = event.target.closest("[data-campaign]");
+    if (!item || !(await confirmLeaveCampaign())) return;
+    await openCampaign(item.dataset.campaign);
+  }),
+);
+async function openCampaign(id) {
+  const data = await api(`/api/campaigns/${id}`);
+  history.replaceState(null, "", `#campaigns/${id}`);
+  showCampaignForm(data);
+}
+function showCampaignForm(data) {
+  campaignState.current = data;
+  campaignState.dirty = false;
+  $("#campaign-dirty").hidden = true;
+  $("#campaign-error").hidden = true;
+  $("#campaign-empty").hidden = Boolean(data);
+  const form = $("#campaign-form");
+  form.hidden = !data;
+  renderCampaignList();
+  if (!data) return;
+  $("#campaign-form-title").textContent = data.name;
+  $("#campaign-meta").textContent = `ID ${data.id} · saved ${new Date(data.updated * 1000).toLocaleString()}`;
+  form.elements.name.value = data.name;
+  form.elements.url.value = data.url;
+  for (const box of form.querySelectorAll("[name=platform]")) box.checked = data.platforms.includes(box.value);
+  form.elements.brief.value = data.brief;
+  form.elements.source_urls.value = data.sources.urls.join("\n");
+  form.elements.channels.value = data.sources.channels.join("\n");
+  form.elements.mentions.value = data.requirements.mentions.join(" ");
+  form.elements.hashtags.value = data.requirements.hashtags.join(" ");
+  form.elements.caption_template.value = data.requirements.caption_template;
+  form.elements.notes.value = data.notes;
+  renderCampaignAssets(data);
+}
+function campaignFields() {
+  const form = $("#campaign-form");
+  const words = (v) => v.split(/[\s,]+/).filter(Boolean);
+  const lines = (v) => v.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+  return {
+    name: form.elements.name.value.trim(),
+    url: form.elements.url.value.trim(),
+    platforms: [...form.querySelectorAll("[name=platform]:checked")].map((b) => b.value),
+    brief: form.elements.brief.value, // kept exactly as pasted
+    sources: { urls: lines(form.elements.source_urls.value), channels: lines(form.elements.channels.value) },
+    requirements: {
+      mentions: words(form.elements.mentions.value),
+      hashtags: words(form.elements.hashtags.value),
+      caption_template: form.elements.caption_template.value,
+    },
+    notes: form.elements.notes.value,
+  };
+}
+function renderCampaignAssets(data) {
+  const logo = data.assets.find((a) => a.id === data.logo);
+  $("#campaign-logo").innerHTML = logo
+    ? `<img src="/campaign-asset/${data.id}/${logo.id}" alt="Campaign logo" />
+       <p class="hint">${escapeHTML(logo.name)} · ${formatSize(logo.size)}${logo.width ? ` · ${logo.width}×${logo.height}` : ""}${logo.transparent ? " · transparent" : logo.width ? " · no transparency" : ""}
+       <button type="button" data-asset-remove="${logo.id}">Remove logo</button></p>`
+    : '<p class="muted">No logo yet.</p>';
+  const refs = data.assets.filter((a) => a.id !== data.logo);
+  $("#campaign-files").innerHTML = refs.length
+    ? refs
+        .map((a) => {
+          const url = `/campaign-asset/${data.id}/${a.id}`;
+          const thumb = a.kind === "image" ? `<img src="${url}" alt="" />` : `<span class="file-kind">${escapeHTML(a.kind.toUpperCase())}</span>`;
+          return `<li>${thumb}<span class="file-name"><a href="${url}" target="_blank" rel="noopener">${escapeHTML(a.name)}</a><br /><span class="hint">${formatSize(a.size)} · ${escapeHTML(a.kind)}</span></span>
+            <button type="button" data-asset-remove="${a.id}" aria-label="Remove ${escapeHTML(a.name)}">Remove</button></li>`;
+        })
+        .join("")
+    : '<li class="muted">No reference files yet.</li>';
+}
+function markCampaignDirty() {
+  if (!campaignState.current) return;
+  campaignState.dirty = true;
+  $("#campaign-dirty").hidden = false;
+}
+$("#campaign-form").addEventListener("input", (event) => {
+  if (event.target.type !== "file") markCampaignDirty();
+});
+$("#campaign-form").addEventListener("change", (event) => {
+  if (event.target.name === "platform") markCampaignDirty();
+});
+function campaignError(message) {
+  const box = $("#campaign-error");
+  box.textContent = message;
+  box.hidden = !message;
+}
+
+$("#campaign-new").addEventListener(
+  "click",
+  safe(async () => {
+    if (!(await confirmLeaveCampaign())) return;
+    const name = await askDialog({
+      title: "New campaign",
+      input: { label: "Campaign name", placeholder: "For example: Summer gaming campaign" },
+      confirmText: "Create",
+      validate: (v) => (v ? "" : "Give the campaign a name."),
+    });
+    if (!name) return;
+    const data = await api("/api/campaigns", { fields: { name } });
+    await loadCampaignList();
+    await openCampaign(data.id);
+    notice(`Campaign "${data.name}" created.`);
+  }),
+);
+$("#campaign-form").addEventListener(
+  "submit",
+  safe(async (event) => {
+    event.preventDefault();
+    const current = campaignState.current;
+    if (!current) return;
+    campaignError("");
+    try {
+      const data = await api(`/api/campaigns/${current.id}/save`, {
+        fields: campaignFields(),
+        revision: current.revision,
+      });
+      showCampaignForm(data);
+      await loadCampaignList();
+      notice("Campaign saved.");
+    } catch (error) {
+      campaignError(error.message);
+    }
+  }),
+);
+$("#campaign-duplicate").addEventListener(
+  "click",
+  safe(async () => {
+    const current = campaignState.current;
+    if (!current || !(await confirmLeaveCampaign())) return;
+    const data = await api(`/api/campaigns/${current.id}/duplicate`, {});
+    await loadCampaignList();
+    await openCampaign(data.id);
+    notice(`Duplicated as "${data.name}" with ${data.assets.length} file(s).`);
+  }),
+);
+$("#campaign-remove").addEventListener(
+  "click",
+  safe(async () => {
+    const current = campaignState.current;
+    if (!current) return;
+    const typed = await askDialog({
+      title: `Remove "${current.name}"?`,
+      html: `<p>This removes the campaign profile and Chopify's stored copies of its ${current.assets.length} file(s). Your original files elsewhere are not touched, and no project or clip is changed.</p>`,
+      input: { label: "Type the campaign name to confirm", placeholder: current.name },
+      confirmText: "Remove campaign",
+      danger: true,
+      validate: (v) => (v === current.name ? "" : "Type the campaign name exactly to confirm."),
+    });
+    if (!typed) return notice("Nothing was removed.");
+    await api(`/api/campaigns/${current.id}/remove`, { confirm: true });
+    campaignState.current = null;
+    campaignState.dirty = false;
+    history.replaceState(null, "", "#campaigns");
+    await loadCampaignList();
+    showCampaignForm(null);
+    notice(`Campaign "${current.name}" removed.`);
+  }),
+);
+$("#campaign-files").parentElement.addEventListener(
+  "click",
+  safe(async (event) => {
+    const button = event.target.closest("[data-asset-remove]");
+    const current = campaignState.current;
+    if (!button || !current) return;
+    const asset = current.assets.find((a) => a.id === button.dataset.assetRemove);
+    if (!asset) return;
+    const ok = await askDialog({
+      title: `Remove "${asset.name}"?`,
+      body: "Chopify deletes its stored copy of this file. The original file you uploaded from is not touched.",
+      confirmText: "Remove file",
+      danger: true,
+    });
+    if (!ok) return;
+    const data = await api(`/api/campaigns/${current.id}/assets/${asset.id}/remove`, { confirm: true });
+    keepCampaignEdits(data);
+    await loadCampaignList();
+  }),
+);
+// Asset changes bump the revision; keep any unsaved typing in the form.
+function keepCampaignEdits(data) {
+  const dirty = campaignState.dirty;
+  const fields = dirty ? campaignFields() : null;
+  showCampaignForm(data);
+  if (dirty) {
+    const form = $("#campaign-form");
+    form.elements.name.value = fields.name;
+    form.elements.url.value = fields.url;
+    for (const box of form.querySelectorAll("[name=platform]")) box.checked = fields.platforms.includes(box.value);
+    form.elements.brief.value = fields.brief;
+    form.elements.source_urls.value = fields.sources.urls.join("\n");
+    form.elements.channels.value = fields.sources.channels.join("\n");
+    form.elements.mentions.value = fields.requirements.mentions.join(" ");
+    form.elements.hashtags.value = fields.requirements.hashtags.join(" ");
+    form.elements.caption_template.value = fields.requirements.caption_template;
+    form.elements.notes.value = fields.notes;
+    markCampaignDirty();
+  }
+}
+async function uploadCampaignFile(file, role) {
+  const current = campaignState.current;
+  const query = new URLSearchParams({ name: file.name, role });
+  let response;
+  try {
+    response = await fetch(`/api/campaigns/${current.id}/upload?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", "X-Chopify-Token": state.token },
+      body: file,
+    });
+  } catch {
+    throw new Error(`"${file.name}" could not be sent. Check that Studio is still running.`);
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Upload failed (${response.status}).`);
+  return data.campaign;
+}
+async function uploadCampaignFiles(files, role) {
+  const status = $("#campaign-upload-status");
+  const problems = [];
+  let added = 0;
+  for (const [index, file] of [...files].entries()) {
+    status.textContent = `Uploading ${index + 1} of ${files.length}: ${file.name}…`;
+    try {
+      keepCampaignEdits(await uploadCampaignFile(file, role));
+      added += 1;
+    } catch (error) {
+      problems.push(error.message);
+    }
+  }
+  status.textContent = added ? `${added} file(s) added.` : "";
+  await loadCampaignList();
+  if (problems.length) campaignError(problems.join(" "));
+}
+$("#cf-logo-file").addEventListener(
+  "change",
+  safe(async (event) => {
+    const files = event.target.files;
+    if (files.length) await uploadCampaignFiles(files, "logo");
+    event.target.value = "";
+  }),
+);
+$("#cf-ref-files").addEventListener(
+  "change",
+  safe(async (event) => {
+    const files = event.target.files;
+    if (files.length) await uploadCampaignFiles(files, "reference");
+    event.target.value = "";
+  }),
+);
+window.addEventListener("beforeunload", (event) => {
+  if (state.view === "campaigns" && campaignState.dirty) event.preventDefault();
+});

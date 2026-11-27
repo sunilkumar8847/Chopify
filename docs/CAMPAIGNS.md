@@ -131,3 +131,44 @@ leaving the logo out.
 | GET | `/api/campaigns/<id>/render-settings` | settings, derived defaults, notes, sources |
 | POST | `/api/campaigns/<id>/render-settings` | `{settings, revision}` or `{reset: true}` |
 | POST | `/api/campaigns/<id>/render` | `{project_id, pick: [1, 3]}`: render candidates |
+
+## Phase 14: compliance checker
+
+Every campaign clip on the Production tab has **Run compliance check**. The
+check reads the **actual rendered file** and the campaign's requirements
+(approved first) and saves a report in the project
+(`compliance/<clip>.json`). It informs; nothing is blocked, and it does not
+promise acceptance by the campaign platform.
+
+| Requirement | How it is checked | Method shown |
+|---|---|---|
+| Video/audio integrity | ffprobe streams + a full `ffmpeg -f null` decode (decode errors fail it, even when ffmpeg exits 0) | measured |
+| Minimum / maximum duration | ffprobe duration (±0.3 s) | measured |
+| Aspect ratio, resolution | ffprobe width/height | measured |
+| Logo present / visible time / whole clip | 10 frames compared with the logo image at the box recorded at render time (opaque pixels only) | measured |
+| Logo position | measured box, then **Manual Check** (does it cover action?) | measured |
+| Captions | subtitle cues + OCR of a caption frame (RapidOCR) | ocr |
+| Hashtags / mentions | in the post description (Phase 15 metadata), or read on screen by OCR when they are burned in | metadata / ocr |
+| Intro / outro text | rendered overlays + OCR; then **Manual Check** | ocr |
+| Content (moments, topic, hook, ...) with verification *AI-assisted* | the AI Gateway reads the clip's own subtitles; a verdict needs a quotation found in that transcript, otherwise it becomes **Unable to Verify**. Reports say "transcript only; the picture was not inspected". | transcript |
+| Publication conditions, eligibility, style, copyright, *manual* items | **Manual Check** with the reason - never passed automatically | manual |
+| Settings the requirements do not state (duration, aspect, logo, captions, hashtags, mentions) | **Not Specified** | - |
+
+Statuses: **Pass**, **Needs Fix** (always with a recommended fix), **Manual
+Check**, **Not Specified**, **Unable to Verify**. Overall: Needs Fix if
+anything needs fixing, otherwise "Needs manual checks" if anything is manual
+or unverifiable, otherwise Pass. Informational requirements are listed, not
+checked.
+
+A report is tied to the clip's SHA-256, the requirement digest and the post
+description; when any of them changes the report is shown as **out of date**
+with the reason. Fix → render again (a new file) → check the new clip. AI
+answers are cached per clip and requirement set; AI failures (quota,
+connection, malformed answers) give Unable to Verify with the reason.
+
+### API
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/campaigns/<id>/compliance` | `{project_id, clip}`: start a check (background) |
+| GET | `/api/campaigns/<id>/production` | includes each clip's report, stale flag and running check |

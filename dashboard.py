@@ -22,6 +22,7 @@ import campaigns
 import campaign_requirements
 import campaign_production
 import campaign_render
+import campaign_compliance
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1397,7 +1398,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts[:2] == ["api", "campaigns"] and len(parts) == 4 and parts[3] == "production":
                 try:
                     return self.send_json(campaign_production.state(
-                        self.app.root, parts[2], busy=self.app.busy))
+                        self.app.root, parts[2], busy=self.app.busy,
+                        uploads=self.app.uploads.entries()))
                 except campaigns.CampaignError as exc:
                     return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) >= 4 and parts[3] == "requirements":
@@ -1908,6 +1910,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(campaign_render.reset(parts[2]))
                 return self.send_json(campaign_render.save(parts[2], body.get("settings"),
                                                            body.get("revision")))
+            if len(parts) == 4 and parts[3] == "compliance":
+                project_id = str(body.get("project_id") or "")
+                clip = str(body.get("clip") or "")
+                path = projects.project_path(self.app.root, project_id)
+                publication = campaign_production.publication_for(
+                    self.app.uploads.entries(), (path / "clips" / clip).resolve())
+                return self.send_json(campaign_compliance.start(
+                    self.app.root, parts[2], project_id, clip, publication=publication), 202)
             if len(parts) == 4 and parts[3] in ("associate", "videos", "discover", "render"):
                 return self.campaign_production_post(parts[2], parts[3], body)
             if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":

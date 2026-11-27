@@ -105,3 +105,31 @@ def test_edit_settings_render_and_list_campaign_clip(browser, studio, tmp_path):
     assert "Clutch round" in browser.evaluate("document.querySelector('.prod-clip').textContent")
     assert browser.evaluate("document.querySelector('.prod-clip img').naturalWidth") > 0
     assert not browser.exceptions, browser.exceptions
+
+
+def test_compliance_check_from_studio(browser, studio, tmp_path, monkeypatch):
+    import campaign_compliance
+    from test_campaign_render import campaign_with_logo, render_project
+    monkeypatch.setattr(campaign_compliance, "_gateway",
+                        lambda *a: {"results": []})                    # no real AI
+    cid = campaign_with_logo()
+    path, _ = render_project(tmp_path, cid)
+    projects.run_project(path, action="render")
+    clip = next((path / "clips").glob("*.mp4"))
+    httpd = studio()
+    open_production(browser, httpd.base, cid)
+    browser.wait("document.querySelector('[data-check]') !== null")
+    browser.evaluate("document.querySelector('[data-check]').click()")
+    browser.wait("document.querySelector('.prod-report') !== null", timeout=120)
+    text = browser.evaluate("document.querySelector('.prod-compliance').textContent")
+    assert "Video and audio integrity" in text and "measured in the video" in text
+    report = campaign_compliance.report(tmp_path / "projects", cid, path.name, clip.name)
+    assert report and not report["stale"]
+    logo_row = next(r for r in report["results"] if r["category"] == "editing.logo_duration")
+    assert logo_row["status"] == "pass"                       # first 5 s, measured in frames
+    # a re-render produces a new clip; the old report stays attached to the old file
+    with open(clip, "ab") as f:
+        f.write(b"\0")
+    browser.evaluate("loadProduction()", await_promise=True)
+    browser.wait("document.querySelector('.prod-compliance').textContent.includes('out of date')")
+    assert not browser.exceptions, browser.exceptions

@@ -57,8 +57,9 @@ def fake_extract(text):
             cat, value = "discovery.min_duration", number[1]
         elif ("no longer than" in low or "maximum" in low) and number:
             cat, value = "discovery.max_duration", number[1]
-        elif "9:16" in low or "vertical" in low:
-            cat, value = "editing.aspect_ratio", "9:16"
+        elif re.search(r"\b\d+:\d+\b", low) or "vertical" in low:
+            ratio = re.search(r"\b(\d+:\d+)\b", low)
+            cat, value = "editing.aspect_ratio", ratio[1] if ratio else "9:16"
         elif "caption" in low and "@" not in low:
             cat, value = "editing.captions", line
         elif "#" in line:

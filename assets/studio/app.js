@@ -3587,9 +3587,9 @@ async function loadProduction() {
     }, 2000);
   }
 }
-function productionBusy(data) {
+let productionBusy = function (data) {
   return (data.publications || []).some((p) => ["queued", "uploading"].includes(p.upload?.state));
-}
+};
 function prodError(message) {
   $("#prod-error").textContent = message;
   $("#prod-error").hidden = !message;
@@ -3865,4 +3865,61 @@ async function productionClick(event) {
     return;
   }
   if (typeof productionClickLater === "function") await productionClickLater(event);
+}
+
+/* Phase 14: compliance checker results on each campaign clip. */
+const STATUS_CLASS = { pass: "status-pass", needs_fix: "status-fail", manual_check: "status-manual",
+  not_specified: "status-na", unable_to_verify: "status-unknown" };
+const METHOD_LABEL = { measured: "measured in the video", ocr: "read on screen (OCR)", metadata: "from render/post metadata",
+  transcript: "AI, from the transcript only", manual: "needs a person", none: "-" };
+function complianceHTML(p, clip) {
+  const c = clip.compliance || {};
+  const job = c.job;
+  const report = c.report;
+  const running = job?.status === "running";
+  const key = `${p.id}/${clip.name}`;
+  let head = '<span class="hint">Not checked yet.</span>';
+  if (report) {
+    const n = report.counts;
+    head = `<strong class="${report.overall === "pass" ? "status-pass" : report.overall === "needs_fix" ? "status-fail" : "status-manual"}">${escapeHTML(report.overall_label)}</strong>
+      <span class="hint">${n.pass} pass · ${n.needs_fix} need fixing · ${n.manual_check} manual · ${n.unable_to_verify} unable to verify · ${n.not_specified} not specified · checked ${new Date(report.created * 1000).toLocaleString()}</span>
+      ${report.stale ? `<p class="req-banner">This report is out of date: ${escapeHTML(report.stale_reasons.join(" "))} Check again.</p>` : ""}`;
+  }
+  const rows = report ? report.results.map((r) => `<tr>
+      <td class="${STATUS_CLASS[r.status]}"><strong>${escapeHTML(r.status_label)}</strong></td>
+      <td><strong>${escapeHTML(r.label || r.category)}</strong>${r.instruction ? `<br /><span class="hint">${escapeHTML(r.instruction)}</span>` : ""}
+        ${r.applies_to?.length ? `<br /><span class="hint">only for ${escapeHTML(r.applies_to.join(", "))}</span>` : ""}</td>
+      <td>${escapeHTML(r.explanation)}${r.evidence.length ? `<ul class="hint">${r.evidence.map((e) => `<li>${escapeHTML(e)}</li>`).join("")}</ul>` : ""}
+        ${r.fix ? `<p><strong>Fix:</strong> ${escapeHTML(r.fix)}</p>` : ""}</td>
+      <td class="hint">${escapeHTML(METHOD_LABEL[r.method] || r.method)}</td></tr>`).join("") : "";
+  return `<div class="prod-compliance"><h4>Compliance</h4>${head}
+    ${job?.status === "failed" ? `<p class="error">The check failed: ${escapeHTML(job.message)}</p>` : ""}
+    ${running ? `<p class="hint">Checking… ${escapeHTML(job.message || "")}</p>` : ""}
+    <div class="campaign-actions"><button type="button" data-check="${escapeHTML(key)}" ${running ? "disabled" : ""}>${report ? "Check again" : "Run compliance check"}</button>
+      ${report?.overall === "needs_fix" ? '<span class="hint">Fix the settings in Edit &amp; brand (or pick another candidate), render again, then check the new clip.</span>' : ""}</div>
+    ${report ? `<details class="prod-report"><summary>Full report (${report.results.length} checks)</summary>
+      <p class="hint">${escapeHTML(report.disclaimer)} Requirements: ${escapeHTML(report.requirements_source)}${report.requirements_version ? ` v${escapeHTML(String(report.requirements_version))}` : ""}.</p>
+      <table><thead><tr><th>Result</th><th>Requirement</th><th>Explanation and evidence</th><th>How checked</th></tr></thead><tbody>${rows}</tbody></table>
+      ${report.informational.length ? `<p class="hint">Informational (not checked): ${report.informational.map((i) => escapeHTML(i.instruction)).join(" · ")}</p>` : ""}
+      ${report.notes.length ? `<ul class="hint">${report.notes.map((n) => `<li>${escapeHTML(n)}</li>`).join("")}</ul>` : ""}
+    </details>` : ""}</div>`;
+}
+function clipExtraHTML(data, p, clip) {
+  return complianceHTML(p, clip) + (typeof publishHTML === "function" ? publishHTML(data, p, clip) : "");
+}
+const productionBusyBase = productionBusy;
+productionBusy = function (data) {
+  return productionBusyBase(data) || data.projects.some((p) => p.clips.some((c) => c.compliance?.job?.status === "running"));
+};
+async function productionClickLater(event) {
+  const id = campaignState.current.id;
+  const checkButton = event.target.closest("[data-check]");
+  if (checkButton) {
+    const [project, ...rest] = checkButton.dataset.check.split("/");
+    await api(`/api/campaigns/${id}/compliance`, { project_id: project, clip: rest.join("/") });
+    notice("Compliance check started.");
+    await loadProduction();
+    return;
+  }
+  if (typeof productionClickPublish === "function") await productionClickPublish(event);
 }

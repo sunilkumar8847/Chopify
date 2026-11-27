@@ -72,7 +72,28 @@ def campaign_clips(path, campaign_id):
     return out
 
 
-def project_summary(root, path, state, campaign_id, busy=False):
+def publication_for(uploads, clip_path, tracking=None):
+    """The post metadata prepared for a clip: Phase 15 tracking first, then the
+    existing YouTube upload queue. None when nothing was prepared yet."""
+    if tracking:
+        meta = tracking.get("metadata")
+        if meta:
+            return {"metadata": meta}
+    for entry in uploads or []:
+        if entry.get("file") == str(clip_path) and entry.get("state") != "cancelled":
+            return {"metadata": entry.get("metadata") or {}}
+    return None
+
+
+def compliance_summary(root, campaign_id, project_id, clip, publication=None):
+    import campaign_compliance
+    report = campaign_compliance.report(root, campaign_id, project_id, clip["name"],
+                                        publication)
+    return {"report": report, "job": campaign_compliance.job(project_id, clip["name"])}
+
+
+def project_summary(root, path, state, campaign_id, busy=False, uploads=None,
+                    tracking=None):
     title = state.get("title") or (state.get("source_meta") or {}).get("title") \
         or Path(str(state.get("source", ""))).name
     return {"id": state["id"], "title": title, "source": state.get("source"),
@@ -80,14 +101,22 @@ def project_summary(root, path, state, campaign_id, busy=False):
             "progress": state.get("progress"), "error": state.get("error"),
             "busy": busy, "associated_at": (state.get("campaign") or {}).get("associated_at"),
             "candidates": candidates(path, campaign_id),
-            "clips": [{k: c[k] for k in ("name", "size", "modified")}
-                      | {"duration": (c["meta"].get("render") or {}).get("verified", {}).get("duration"),
-                         "start": c["meta"].get("start"), "end": c["meta"].get("end"),
-                         "title": c["meta"].get("title"), "campaign": c["meta"].get("campaign")}
+            "clips": [_clip_view(root, campaign_id, state["id"], c, uploads, tracking)
                       for c in campaign_clips(path, campaign_id)]}
 
 
-def state(root, campaign_id, busy=lambda project_id: False):
+def _clip_view(root, campaign_id, project_id, c, uploads, tracking):
+    record = (tracking or {}).get(f"{project_id}/{c['name']}")
+    publication = publication_for(uploads, c["path"], record)
+    view = {k: c[k] for k in ("name", "size", "modified")}
+    view.update(duration=(c["meta"].get("render") or {}).get("verified", {}).get("duration"),
+                start=c["meta"].get("start"), end=c["meta"].get("end"),
+                title=c["meta"].get("title"), campaign=c["meta"].get("campaign"),
+                compliance=compliance_summary(root, campaign_id, project_id, c, publication))
+    return view
+
+
+def state(root, campaign_id, busy=lambda project_id: False, uploads=None, tracking=None):
     import campaign_context
     ctx = campaign_context.load(campaign_id)
     others = []
@@ -99,7 +128,8 @@ def state(root, campaign_id, busy=lambda project_id: False):
                            "linked_to": link, "created": s.get("created")})
     return {"campaign": campaign_context.summary(ctx),
             "duration_limits": campaign_context.duration_limits(ctx),
-            "projects": [project_summary(root, p, s, campaign_id, busy(s["id"]))
+            "projects": [project_summary(root, p, s, campaign_id, busy(s["id"]), uploads,
+                                         tracking)
                          for p, s in linked_projects(root, campaign_id)],
             "other_projects": sorted(others, key=lambda x: -(x.get("created") or 0))[:100],
             "generated": time.time()}

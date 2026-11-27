@@ -2300,3 +2300,14 @@ button.danger {
   padding: 6px 4px;
   text-align: left;
 }
+.prod-compliance,
+.prod-publish {
+  border-top: 1px dashed var(--line);
+  margin-top: 8px;
+  padding-top: 6px;
+}
+.prod-compliance h4,
+.prod-publish h4 {
+  margin: 4px 0;
+  font-size: 13px;
+}

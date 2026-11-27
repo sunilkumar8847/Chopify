@@ -71,7 +71,37 @@
               <button type="button" role="tab" id="tab-requirements" aria-selected="false">
                 Requirements <span id="tab-req-badge" class="req-badge"></span>
               </button>
+              <button type="button" role="tab" id="tab-production" aria-selected="false">Production</button>
             </div>
+            <section id="campaign-prod" class="panel campaign-prod" aria-labelledby="prod-title" hidden>
+              <div class="panel-title">
+                <h2 id="prod-title">Campaign production</h2>
+                <span id="prod-source" class="req-state"></span>
+              </div>
+              <ol class="prod-steps">
+                <li>Videos</li><li>Discover clips</li><li>Edit &amp; brand</li>
+                <li>Check compliance</li><li>Publish</li><li>Track submission</li>
+              </ol>
+              <div id="prod-notes" class="req-banner" hidden></div>
+              <h3>1. Videos for this campaign</h3>
+              <div class="prod-add">
+                <label>Add a new video (file path or URL)
+                  <input id="prod-source-input" placeholder="https://www.youtube.com/watch?v=… or C:\videos\match.mp4" />
+                </label>
+                <button id="prod-add-video" type="button" class="primary">Add and find campaign clips</button>
+              </div>
+              <div class="prod-add">
+                <label>…or link an existing project
+                  <select id="prod-link-select"><option value="">Choose a project</option></select>
+                </label>
+                <button id="prod-link" type="button">Link project</button>
+              </div>
+              <p id="prod-error" class="error" role="alert" hidden></p>
+              <div id="prod-projects"></div>
+              <div id="prod-render-settings"></div>
+              <div id="prod-clips"></div>
+              <div id="prod-history"></div>
+            </section>
             <section id="campaign-req" class="panel campaign-req" aria-labelledby="req-title" hidden>
               <div class="panel-title">
                 <h2 id="req-title">Campaign requirements</h2>

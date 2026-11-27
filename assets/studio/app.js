@@ -2883,7 +2883,7 @@ function showCampaignForm(data) {
   const form = $("#campaign-form");
   form.hidden = !data;
   if (!data || data.id !== reqState.campaign) resetRequirements(data);
-  else campaignTab($("#campaign-req").hidden ? "profile" : "requirements");
+  else campaignTab(currentCampaignTab());
   renderCampaignList();
   if (!data) return;
   $("#campaign-form-title").textContent = data.name;
@@ -3128,12 +3128,16 @@ const REQ_VERIFY = { automatic: "Automatic", ai_assisted: "AI-assisted", manual:
 const REQ_STATUS = { confirmed: "Confirmed", ambiguous: "Ambiguous", requires_clarification: "Requires clarification" };
 
 function campaignTab(name) {
-  const requirements = name === "requirements";
-  $("#tab-profile").setAttribute("aria-selected", String(!requirements));
-  $("#tab-requirements").setAttribute("aria-selected", String(requirements));
   const open = Boolean(campaignState.current);
-  $("#campaign-form").hidden = requirements || !open;
-  $("#campaign-req").hidden = !requirements || !open;
+  for (const [tab, panel, key] of [["#tab-profile", "#campaign-form", "profile"],
+    ["#tab-requirements", "#campaign-req", "requirements"], ["#tab-production", "#campaign-prod", "production"]]) {
+    $(tab).setAttribute("aria-selected", String(name === key));
+    $(panel).hidden = name !== key || !open;
+  }
+  if (name !== "production") clearTimeout(prodState.poll);
+}
+function currentCampaignTab() {
+  return !$("#campaign-req").hidden ? "requirements" : !$("#campaign-prod").hidden ? "production" : "profile";
 }
 $("#tab-profile").addEventListener("click", safe(async () => {
   if (!(await confirmLeaveRequirements())) return;
@@ -3562,4 +3566,186 @@ function pollAnalysis() {
     await loadCampaignList();
   };
   tick();
+}
+
+/* -------------------------------------------------- Campaign production
+   Phases 12-15: videos -> campaign-aware discovery -> edit & brand ->
+   compliance -> publish -> submission tracking. Uses real projects and jobs. */
+const prodState = { data: null, poll: null, open: new Set(), selected: {} };
+
+async function loadProduction() {
+  const id = campaignState.current?.id;
+  if (!id) return;
+  const data = await api(`/api/campaigns/${id}/production`);
+  if (campaignState.current?.id !== id) return;
+  prodState.data = data;
+  renderProduction();
+  clearTimeout(prodState.poll);
+  if (data.projects.some((p) => p.busy || ["queued", "running"].includes(p.status)) || productionBusy(data)) {
+    prodState.poll = setTimeout(() => {
+      if (!$("#campaign-prod").hidden) loadProduction().catch(() => {});
+    }, 2000);
+  }
+}
+function productionBusy(data) {
+  return (data.publications || []).some((p) => ["queued", "uploading"].includes(p.upload?.state));
+}
+function prodError(message) {
+  $("#prod-error").textContent = message;
+  $("#prod-error").hidden = !message;
+}
+function clock(seconds) {
+  const s = Math.max(0, Number(seconds) || 0);
+  const m = Math.floor(s / 60);
+  return `${m}:${(s - m * 60).toFixed(1).padStart(4, "0")}`;
+}
+function renderProduction() {
+  const data = prodState.data;
+  const c = data.campaign;
+  const label = { approved: `Approved requirements (version ${c.requirements_version})`, draft: "Unapproved draft requirements", none: "No analysed requirements" };
+  $("#prod-source").textContent = label[c.requirements_source];
+  $("#prod-source").className = `req-state ${c.requirements_source === "approved" ? "approved" : "draft"}`;
+  const [low, high] = data.duration_limits;
+  const notes = [...c.notes];
+  if (low || high) notes.push(`Campaign clip length: ${low ? `at least ${low} s` : ""}${low && high ? ", " : ""}${high ? `at most ${high} s` : ""}.`);
+  $("#prod-notes").hidden = !notes.length;
+  $("#prod-notes").innerHTML = notes.map((n) => `<p>${escapeHTML(n)}</p>`).join("");
+  $("#prod-link-select").innerHTML = '<option value="">Choose a project</option>' + data.other_projects
+    .map((p) => `<option value="${p.id}">${escapeHTML(p.title || p.id)}${p.linked_to ? " (linked to another campaign)" : ""}</option>`).join("");
+  $("#prod-projects").innerHTML = data.projects.length
+    ? data.projects.map(projectCardHTML).join("")
+    : '<p class="muted">No videos yet. Add a video or link an existing project.</p>';
+  if (typeof renderProductionLater === "function") renderProductionLater(data);
+}
+function projectCardHTML(p) {
+  const running = p.busy || ["queued", "running"].includes(p.status);
+  const progress = p.progress && p.progress.total ? ` · ${p.progress.done}/${p.progress.total}` : "";
+  const cand = p.candidates;
+  const items = cand.items;
+  const stale = items.length && !cand.campaign_selection;
+  const open = prodState.open.has(p.id);
+  const selected = prodState.selected[p.id] || new Set();
+  const rows = items.map((it) => {
+    const chips = [
+      ...it.matched.map((m) => `<span class="req-chip confirmed" title="${escapeHTML(m.instruction)}">✓ ${escapeHTML(m.ref)} ${escapeHTML(m.category.split(".")[1])}</span>`),
+      ...it.unmet.map((m) => `<span class="req-chip requires_clarification" title="${escapeHTML(m.instruction)}">✗ ${escapeHTML(m.ref)} ${escapeHTML(m.category.split(".")[1])}</span>`),
+    ].join(" ");
+    const evidence = it.evidence.map((e) => `<blockquote><span class="hint">${clock(e.start)}</span> ${escapeHTML(e.text)}</blockquote>`).join("");
+    return `<details class="prod-cand" data-cand="${p.id}:${it.number}">
+      <summary><input type="checkbox" data-pick="${p.id}" value="${it.number}" ${selected.has(it.number) ? "checked" : ""} aria-label="Select clip ${it.number}" />
+        <span class="prod-rank">#${it.rank ?? "-"}</span>
+        <span class="req-text">${escapeHTML(it.title || "Clip")}</span>
+        <span class="hint">${clock(it.start)}-${clock(it.end)} · ${it.duration.toFixed(1)} s</span>
+        ${chip("conf", `score ${Number(it.score).toFixed(1)}`)}
+        ${it.relevance != null ? chip(it.relevance >= 6 ? "confirmed" : "ambiguous", `campaign fit ${it.relevance}/10`) : ""}
+      </summary>
+      <p>${escapeHTML(it.explanation || "")}</p>
+      ${chips ? `<p>${chips}</p>` : ""}
+      ${evidence ? `<div><strong>Transcript evidence</strong>${evidence}</div>` : '<p class="hint">No transcript evidence was cited for this clip.</p>'}
+      ${it.notes.length ? `<ul class="hint">${it.notes.map((n) => `<li>${escapeHTML(n)}</li>`).join("")}</ul>` : ""}
+      ${it.story_score != null ? `<p class="hint">Story score ${it.story_score} · requirement coverage ${Math.round((it.coverage || 0) * 100)}%</p>` : ""}
+    </details>`;
+  }).join("");
+  const warnings = (cand.selection.warnings || []).map((w) => `<li>${escapeHTML(w)}</li>`).join("");
+  return `<div class="prod-project" data-project="${p.id}">
+    <div class="prod-project-head">
+      <div><strong>${escapeHTML(p.title || p.id)}</strong>
+        <span class="hint">${escapeHTML(p.status || "")}${p.stage ? ` · ${escapeHTML(p.stage)}` : ""}${progress}</span></div>
+      <div class="campaign-actions">
+        <button type="button" data-discover="${p.id}" ${running ? "disabled" : ""}>${items.length ? "Find campaign clips again" : "Find campaign clips"}</button>
+        <a href="#project/${p.id}" data-open-project="${p.id}">Open project</a>
+        <button type="button" data-unlink="${p.id}" ${running ? "disabled" : ""}>Unlink</button>
+      </div>
+    </div>
+    ${p.error ? `<p class="error">${escapeHTML(p.error)}</p>` : ""}
+    ${stale ? '<p class="req-banner">These candidates were found without this campaign. Press "Find campaign clips" to rank them for the campaign.</p>' : ""}
+    ${items.length ? `<details class="prod-cands" data-cands="${p.id}" ${open ? "open" : ""}><summary>${items.length} candidate clip(s), best first${cand.selection.threshold != null ? ` · quality floor ${cand.selection.threshold}` : ""}</summary>
+      ${rows}
+      ${warnings ? `<details><summary>Discovery notes</summary><ul>${warnings}</ul></details>` : ""}
+      <div class="campaign-actions"><button type="button" class="primary" data-render="${p.id}" ${running ? "disabled" : ""}>Render selected for this campaign</button>
+        <span class="hint">Uses the campaign's edit &amp; brand settings below.</span></div>
+    </details>` : running ? "" : '<p class="muted">No candidates yet.</p>'}
+  </div>`;
+}
+$("#campaign-prod").addEventListener("toggle", (event) => {
+  const box = event.target.closest?.("[data-cands]");
+  if (!box || event.target !== box) return;
+  if (box.open) prodState.open.add(box.dataset.cands);
+  else prodState.open.delete(box.dataset.cands);
+}, true);
+$("#campaign-prod").addEventListener("change", (event) => {
+  const pick = event.target.closest("[data-pick]");
+  if (!pick) return;
+  const set = (prodState.selected[pick.dataset.pick] ||= new Set());
+  if (pick.checked) set.add(Number(pick.value));
+  else set.delete(Number(pick.value));
+});
+$("#campaign-prod").addEventListener("click", safe(async (event) => {
+  const id = campaignState.current?.id;
+  const target = event.target;
+  if (target.closest("[data-pick]")) {
+    event.stopPropagation();          // ticking a box does not open the details
+    return;
+  }
+  const discover = target.closest("[data-discover]");
+  const unlink = target.closest("[data-unlink]");
+  const openProject = target.closest("[data-open-project]");
+  prodError("");
+  try {
+    if (discover) {
+      await api(`/api/campaigns/${id}/discover`, { project_id: discover.dataset.discover });
+      notice("Campaign-aware discovery queued.");
+      prodState.open.add(discover.dataset.discover);
+      await loadProduction();
+    } else if (unlink) {
+      const ok = await askDialog({ title: "Unlink this video?", body: "The project and its clips stay; it is only no longer part of this campaign.", confirmText: "Unlink" });
+      if (!ok) return;
+      await api(`/api/campaigns/${id}/associate`, { project_id: unlink.dataset.unlink, link: false });
+      await loadProduction();
+    } else if (openProject) {
+      event.preventDefault();
+      if (typeof openProjectById === "function") await openProjectById(openProject.dataset.openProject);
+      else location.hash = `#project/${openProject.dataset.openProject}`;
+    } else if (typeof productionClick === "function") {
+      await productionClick(event);
+    }
+  } catch (error) {
+    prodError(error.message);
+  }
+}));
+$("#prod-add-video").addEventListener("click", safe(async () => {
+  prodError("");
+  const source = $("#prod-source-input").value.trim();
+  if (!source) return prodError("Enter a video file path or URL.");
+  try {
+    const project = await api(`/api/campaigns/${campaignState.current.id}/videos`, { source });
+    $("#prod-source-input").value = "";
+    prodState.open.add(project.id);
+    notice("Video added; campaign-aware discovery started.");
+    await loadProduction();
+  } catch (error) {
+    prodError(error.message);
+  }
+}));
+$("#prod-link").addEventListener("click", safe(async () => {
+  prodError("");
+  const projectId = $("#prod-link-select").value;
+  if (!projectId) return prodError("Choose a project to link.");
+  try {
+    await api(`/api/campaigns/${campaignState.current.id}/associate`, { project_id: projectId });
+    notice("Project linked. Press \"Find campaign clips\" to rank its clips for this campaign.");
+    await loadProduction();
+  } catch (error) {
+    prodError(error.message);
+  }
+}));
+
+$("#tab-production").addEventListener("click", safe(async () => {
+  if (!(await confirmLeaveCampaign()) || !(await confirmLeaveRequirements())) return;
+  campaignTab("production");
+  await loadProduction();
+}));
+async function openProjectById(id) {
+  $("#campaigns-view").hidden = true;
+  await selectProject(id);
 }

@@ -382,6 +382,39 @@ def init_project(path, source, options, project_id=None):
     return state
 
 
+def set_campaign(path, campaign_id):
+    """Link a project to a campaign (Phase 12) or unlink it (None).
+
+    Stored outside ``options`` so render cache keys of projects without a
+    campaign never change."""
+    if campaign_id is not None:
+        import campaigns
+        campaigns.load(campaign_id)                 # exists and is readable
+    def change(state):
+        if campaign_id is None:
+            state.pop("campaign", None)
+        else:
+            old = state.get("campaign") or {}
+            state["campaign"] = {"id": campaign_id,
+                                 "associated_at": old.get("associated_at") if
+                                 old.get("id") == campaign_id else time.time()}
+    return update_project(path, change)
+
+
+def campaign_for(state):
+    """The linked campaign's context, or None (errors are reported, not raised)."""
+    link = state.get("campaign") or {}
+    if not link.get("id"):
+        return None
+    import campaign_context
+    try:
+        return campaign_context.load(link["id"])
+    except ValueError as exc:
+        print(f"Campaign {link['id']} could not be loaded ({exc}); clips are found "
+              "without it.", flush=True)
+        return None
+
+
 def read_project(path):
     return read_json(Path(path) / "project.json")
 
@@ -746,6 +779,11 @@ def _run_project(path, action, preview, pick, resume, progress):
             stage("discover")
             data = read_json(transcript_path)
             discovery_key, selection_key = score_keys(transcript_key, data, options)
+            campaign = campaign_for(state)
+            if campaign is not None:
+                import story as story_mod
+                selection_key = digest([selection_key, "campaign", campaign["digest"],
+                                        story_mod.CAMPAIGN_PROMPT_VERSION])
             candidates_path = path / "candidates.json"
             selection_path = path / "selection.json"
             segments_path = path / "segments.json"
@@ -767,11 +805,12 @@ def _run_project(path, action, preview, pick, resume, progress):
 
                 stage("select")
                 story_provider = None
-                if options.get("clip_mode") == "story":
+                if options.get("clip_mode") == "story" or campaign is not None:
                     import story
                     story_provider = story.available(options)
                     if story_provider is None:
-                        print("Story mode needs the AI judge; it is not available, so "
+                        print(("Campaign-aware discovery" if campaign is not None else
+                               "Story mode") + " needs the AI judge; it is not available, so "
                               "clips are found with automatic scoring.", flush=True)
                 if (story_provider is not None and (
                         not resume or state["cache"].get("selection") != selection_key
@@ -782,13 +821,32 @@ def _run_project(path, action, preview, pick, resume, progress):
                         state["progress"] = {"stage": "stories", "done": done, "total": total,
                                              "detail": f"part {done}/{total} read"}
                         save_project(path, state)
+                    min_len = options["min_len"]
+                    max_len = min(options["max_len"], SHORTS_MAX_SECONDS)
+                    if campaign is not None:
+                        import campaign_context
+                        low, high = campaign_context.duration_limits(campaign)
+                        if low:
+                            min_len = max(min_len, low)
+                        if high:
+                            max_len = min(max_len, high)
+                        if min_len > max_len:
+                            raise ValueError(
+                                f"The campaign's clip length rules cannot be met: at least "
+                                f"{min_len:g} s and at most {max_len:g} s.")
+                        print(f"Campaign-aware discovery for '{campaign['name']}' "
+                              f"({campaign['source']} requirements, "
+                              f"{len(campaign['requirements'])} used; clips "
+                              f"{min_len:g}-{max_len:g} s).", flush=True)
+                        for note in campaign["notes"]:
+                            print(f"Campaign: {note}", flush=True)
                     story.select(path, story_provider,
                                  title=(state.get("source_meta") or {}).get("title")
                                  or state.get("title") or "",
-                                 min_len=options["min_len"],
-                                 max_len=min(options["max_len"], SHORTS_MAX_SECONDS),
+                                 min_len=min_len, max_len=max_len,
                                  max_clips=options["max_clips"],
-                                 min_score=options["min_score"], progress=story_progress)
+                                 min_score=options["min_score"], progress=story_progress,
+                                 campaign=campaign)
                     state["cache"]["selection"] = selection_key
                     save_project(path, state)
                 elif (not resume or state["cache"].get("selection") != selection_key

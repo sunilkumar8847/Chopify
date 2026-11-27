@@ -2159,3 +2159,144 @@ button.danger {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* ------------------------------------------ Campaign production (Phases 12-15) */
+.prod-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  margin: 6px 0 14px;
+}
+.prod-steps li {
+  counter-increment: step;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.prod-steps li::before {
+  content: counter(step) ". ";
+  color: var(--accent);
+}
+.campaign-prod h3 {
+  font-size: 14px;
+  margin: 18px 0 8px;
+}
+.prod-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+  margin-bottom: 10px;
+}
+.prod-add label {
+  flex: 1 1 320px;
+  margin: 0;
+}
+.prod-add input,
+.prod-add select {
+  width: 100%;
+}
+.prod-project,
+.prod-clip {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+}
+.prod-project-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+}
+.prod-project-head .campaign-actions {
+  margin: 0;
+}
+.prod-cands > summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+.prod-cand {
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+}
+.prod-cand > summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.prod-rank {
+  font-family: Consolas, monospace;
+  color: var(--accent);
+}
+.prod-cand blockquote {
+  margin: 4px 0;
+  padding: 4px 8px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg);
+}
+.prod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+.prod-grid label {
+  margin: 0;
+}
+.prod-grid input,
+.prod-grid select,
+.prod-grid textarea {
+  width: 100%;
+}
+.prod-clip-head {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.prod-clip-head img {
+  width: 90px;
+  height: 160px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--bg);
+  flex: none;
+}
+.prod-clip-body {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+.status-pass { color: var(--accent); }
+.status-fail { color: var(--danger); }
+.status-manual, .status-unknown { color: #e6c46a; }
+.status-na { color: var(--muted); }
+.prod-report table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.prod-report td,
+.prod-report th {
+  border-top: 1px solid var(--line);
+  padding: 6px 4px;
+  text-align: left;
+  vertical-align: top;
+}
+.prod-history table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.prod-history td,
+.prod-history th {
+  border-top: 1px solid var(--line);
+  padding: 6px 4px;
+  text-align: left;
+}

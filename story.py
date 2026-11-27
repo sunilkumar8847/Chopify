@@ -93,6 +93,38 @@ SCHEMA = {
                 "engagement_score": {"type": "integer", "description": "0-10: would people watch and share it"}}}}}}
 
 
+# Campaign-aware discovery (Phase 12): the same story pass, told about the
+# campaign's requirements. Only used when a project is linked to a campaign;
+# normal projects keep the prompts, schema and cache keys above unchanged.
+CAMPAIGN_PROMPT_VERSION = 1
+CAMPAIGN_WEIGHTS = {"story": 0.5, "relevance": 0.35, "coverage": 0.15}
+CAMPAIGN_SYSTEM = SYSTEM + """
+
+This video is clipped for a specific CAMPAIGN (described in the message). Prefer
+stories that fit the campaign: its subjects, requested moments, reactions, hook and
+length rules. For each story also give:
+- campaign_score 0-10: how well it fits the campaign (0 = unrelated);
+- matched: ids (C1, C2, ...) of campaign requirements this clip satisfies;
+- unmet: ids of requirements that apply to clips but this clip does not satisfy;
+- excluded: true if the clip shows something the campaign forbids or excludes;
+- campaign_why: one sentence on why it fits (or not), citing the transcript;
+- evidence: sentence numbers that show the campaign fit.
+Never claim a requirement is met without transcript evidence. Only use ids shown."""
+CAMPAIGN_FIELDS = {
+    "campaign_score": {"type": "integer", "description": "0-10 fit with the campaign"},
+    "matched": {"type": "array", "items": {"type": "string"}},
+    "unmet": {"type": "array", "items": {"type": "string"}},
+    "excluded": {"type": "boolean"},
+    "campaign_why": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "integer"}},
+}
+CAMPAIGN_SCHEMA = json.loads(json.dumps(SCHEMA))
+CAMPAIGN_SCHEMA["properties"]["stories"]["items"]["properties"].update(CAMPAIGN_FIELDS)
+CAMPAIGN_SCHEMA["properties"]["stories"]["items"]["required"] += ["campaign_score", "matched",
+                                                                   "unmet", "excluded",
+                                                                   "campaign_why", "evidence"]
+
+
 # --------------------------------------------------------------- transcript
 
 def clean_words(words):
@@ -150,11 +182,15 @@ def _clock(t):
     return f"{t // 3600}:{t % 3600 // 60:02}:{t % 60:02}" if t >= 3600 else f"{t // 60}:{t % 60:02}"
 
 
-def chunk_prompt(sents, first, last, title, so_far):
+def chunk_prompt(sents, first, last, title, so_far, campaign=None):
     lines = [f"[{i}] ({_clock(sents[i]['start'])}) {sents[i]['text']}"
              for i in range(first, last + 1)]
     context = " ".join(so_far[-6:]) or "This is the start of the video."
-    return (f"Video title: {title or 'unknown'}\n"
+    block = ""
+    if campaign is not None:
+        import campaign_context
+        block = campaign_context.prompt_block(campaign) + "\n\n"
+    return (block + f"Video title: {title or 'unknown'}\n"
             f"What happened before this part: {context}\n\n"
             f"Transcript sentences {first}-{last}:\n" + "\n".join(lines))
 
@@ -176,7 +212,8 @@ def _save_cache(path, cache):
     temp.replace(target)
 
 
-def judge_chunks(path, provider, sents, title, progress=None, sleep=time.sleep):
+def judge_chunks(path, provider, sents, title, progress=None, sleep=time.sleep,
+                 campaign=None):
     """Run the AI pass over every chunk. Returns (proposals, warnings)."""
     import llm as llm_mod
     path = Path(path)
@@ -184,21 +221,24 @@ def judge_chunks(path, provider, sents, title, progress=None, sleep=time.sleep):
     so_far, proposals, warnings = [], [], []
     parts = chunks(sents)
     for n, (first, last) in enumerate(parts, 1):
-        prompt = chunk_prompt(sents, first, last, title, so_far)
+        prompt = chunk_prompt(sents, first, last, title, so_far, campaign)
         # Keyed on this part's own text (not the running summary): one failed
         # call must not invalidate every later part's cached answer.
         own = chunk_prompt(sents, first, last, title, [])
-        key = hashlib.sha256(json.dumps([provider.label, PROMPT_VERSION, own]).encode(
-            "utf-8")).hexdigest()[:24]
+        parts_key = [provider.label, PROMPT_VERSION, own]
+        if campaign is not None:          # campaign answers never mix with normal ones
+            parts_key += ["campaign", CAMPAIGN_PROMPT_VERSION, campaign["digest"]]
+        key = hashlib.sha256(json.dumps(parts_key).encode("utf-8")).hexdigest()[:24]
+        system, schema = (CAMPAIGN_SYSTEM, CAMPAIGN_SCHEMA) if campaign else (SYSTEM, SCHEMA)
         result = cache.get(key)
         if result is None:
             for attempt in range(2):
                 try:
                     if getattr(provider, "accepts_hints", False):
-                        result = provider.chat_json(SYSTEM, prompt, schema=SCHEMA,
+                        result = provider.chat_json(system, prompt, schema=schema,
                                                     reasoning="low", max_output_tokens=4000)
                     else:
-                        result = provider.chat_json(SYSTEM, prompt, schema=SCHEMA)
+                        result = provider.chat_json(system, prompt, schema=schema)
                     break
                 except llm_mod.LLMError as exc:
                     if attempt:
@@ -252,7 +292,7 @@ def non_gameplay(scene_list, start, end):
 
 
 def build(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
-          duration=None):
+          duration=None, campaign=None):
     """One validated candidate segment from an AI proposal, or None."""
     try:
         first, last = int(proposal.get("first", -1)), int(proposal.get("last", -1))
@@ -300,7 +340,7 @@ def build(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
     overall = round(max(0.0, base - penalty), 2)
     text = " ".join(s["text"] for s in sents[first:last + 1])
     title = re.sub(r"\s+", " ", str(proposal.get("title") or "")).strip()[:90]
-    return {
+    candidate = {
         "start": round(start, 2), "end": round(end, 2), "duration": round(end - start, 2),
         "hook": title or " ".join(text.split()[:8]),
         "overall": overall, "raw_score": base,
@@ -314,6 +354,69 @@ def build(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
                   "sentences": [first, last], "text": text[:2000]},
         "boundaries": {"mode": "story", "notes": ["whole sentences, payoff kept"]},
     }
+    if campaign is not None:
+        candidate = campaign_fit(candidate, proposal, sents, first, last, campaign)
+    return candidate
+
+
+def campaign_fit(candidate, proposal, sents, first, last, campaign):
+    """Campaign relevance, matched/unmet requirements and transcript evidence.
+
+    Requirement ids are checked against the ids sent to the AI; evidence is
+    the real transcript sentences inside the clip that the AI cited (never
+    the AI's own wording)."""
+    import campaign_context
+    known = campaign_context.requirement_map(campaign)
+    try:
+        relevance = float(proposal.get("campaign_score"))
+    except (TypeError, ValueError):
+        relevance = None
+    notes = []
+    if relevance is None or not 0 <= relevance <= 10:
+        notes.append("The AI gave no valid campaign score; counted as 0.")
+        relevance = 0.0
+
+    def ids(field):
+        out = []
+        for value in proposal.get(field) or []:
+            value = str(value).strip().upper()
+            if value in known and value not in out:
+                out.append(value)
+            elif value not in known:
+                notes.append(f"Ignored unknown requirement id '{value}'.")
+        return out
+    matched = ids("matched")
+    unmet = [i for i in ids("unmet") if i not in matched]
+    evidence = []
+    for n in proposal.get("evidence") or []:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if first <= n <= last and n not in [e["sentence"] for e in evidence]:
+            evidence.append({"sentence": n, "start": round(sents[n]["start"], 2),
+                             "end": round(sents[n]["end"], 2), "text": sents[n]["text"][:400]})
+    if matched and not evidence:
+        notes.append("No transcript sentence inside the clip was cited as evidence.")
+    total = len(matched) + len(unmet)
+    coverage = (len(matched) / total) if total else relevance / 10
+    story_score = candidate["overall"]
+    w = CAMPAIGN_WEIGHTS
+    overall = round(w["story"] * story_score + w["relevance"] * relevance
+                    + w["coverage"] * coverage * 10, 2)
+    def describe(short):
+        r = known[short]
+        return {"id": r["id"], "ref": short, "category": r["category"],
+                "type": r["type"], "instruction": r["instruction"][:300]}
+    candidate.update(overall=overall, raw_score=candidate["raw_score"])
+    candidate["campaign"] = {
+        "campaign_id": campaign["id"], "requirements_source": campaign["source"],
+        "relevance": round(relevance, 1), "coverage": round(coverage, 2),
+        "story_score": story_score, "excluded": proposal.get("excluded") is True,
+        "explanation": str(proposal.get("campaign_why") or "")[:400],
+        "matched": [describe(i) for i in matched], "unmet": [describe(i) for i in unmet],
+        "evidence": evidence[:6], "notes": notes}
+    return candidate
 
 
 def _overlap(a, b):
@@ -355,7 +458,7 @@ def choose(candidates, duration, max_clips=None, min_score=None):
 # -------------------------------------------------------------- entry point
 
 def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=None,
-           min_score=None, progress=None):
+           min_score=None, progress=None, campaign=None):
     """Write segments.json / selection.json for clip mode "story".
 
     Returns the selection stats. Raises ValueError when there is no
@@ -372,10 +475,13 @@ def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=N
     except (OSError, ValueError, KeyError):
         scene_list = []
     started = time.time()
-    proposals, warnings = judge_chunks(path, provider, sents, title, progress)
+    proposals, warnings = judge_chunks(path, provider, sents, title, progress,
+                                       campaign=campaign)
     duration = float(data.get("duration") or words[-1]["end"])
-    built = [c for c in (build(p, sents, words, scene_list, min_len, max_len, duration)
-                         for p in proposals) if c]
+    built = [c for c in (build(p, sents, words, scene_list, min_len, max_len, duration,
+                               campaign) for p in proposals) if c]
+    excluded = [c for c in built if (c.get("campaign") or {}).get("excluded")]
+    built = [c for c in built if c not in excluded]
     ranked, duplicates = dedupe(built)
     chosen, threshold = choose(ranked, duration, max_clips, min_score)
     chosen.sort(key=lambda c: c["start"])
@@ -394,8 +500,17 @@ def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=N
         "duration_min": min((c["duration"] for c in chosen), default=None),
         "duration_max": max((c["duration"] for c in chosen), default=None),
         "max_duration": SHORTS_MAX, "warnings": warnings,
+        "min_len": min_len, "max_len": max_len,
         "seconds": round(time.time() - started, 1),
         "ranked": [{k: c[k] for k in ("start", "end", "overall", "hook")} for c in ranked[:30]]}
+    if campaign is not None:
+        import campaign_context
+        stats["campaign"] = {**campaign_context.summary(campaign),
+                             "excluded": [{"start": c["start"], "end": c["end"],
+                                           "hook": c["hook"],
+                                           "why": c["campaign"]["explanation"]}
+                                          for c in excluded],
+                             "weights": CAMPAIGN_WEIGHTS}
     (path / "segments.json").write_text(json.dumps(chosen, indent=1, ensure_ascii=False),
                                         encoding="utf-8")
     (path / "selection.json").write_text(json.dumps(stats, indent=1, ensure_ascii=False),

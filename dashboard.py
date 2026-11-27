@@ -20,6 +20,7 @@ import applog
 import automation
 import campaigns
 import campaign_requirements
+import campaign_production
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1387,6 +1388,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(ai_studio.overview())
             if parts == ["api", "storage"]:
                 return self.send_json(self.app.storage_overview())
+            if parts[:2] == ["api", "campaigns"] and len(parts) == 4 and parts[3] == "production":
+                try:
+                    return self.send_json(campaign_production.state(
+                        self.app.root, parts[2], busy=self.app.busy))
+                except campaigns.CampaignError as exc:
+                    return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) >= 4 and parts[3] == "requirements":
                 try:
                     if len(parts) == 4:
@@ -1890,6 +1897,8 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "discard":
                     return self.send_json(req.discard_draft(
                         parts[2], confirm=body.get("confirm") is True))
+            if len(parts) == 4 and parts[3] in ("associate", "videos", "discover"):
+                return self.campaign_production_post(parts[2], parts[3], body)
             if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":
                 return self.send_json(campaigns.remove_asset(
                     parts[2], parts[4], confirm=body.get("confirm") is True))
@@ -1899,6 +1908,50 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(exc), "conflict": True}, 409)
         except campaigns.CampaignError as exc:
             return self.send_json({"error": str(exc)}, 400)
+        return self.send_json({"error": "Not found."}, 404)
+
+    def campaign_production_post(self, campaign_id, action, body):
+        """Phase 12: link videos to a campaign and run campaign-aware discovery."""
+        app = self.app
+        campaigns.load(campaign_id)
+        if action == "associate":
+            project_id = str(body.get("project_id") or "")
+            if app.busy(project_id):
+                raise campaigns.CampaignError("This project is busy; wait for it to finish.")
+            state = campaign_production.associate(app.root, project_id, campaign_id,
+                                                  link=body.get("link") is not False)
+            applog.info("campaign.associate", "Project campaign link changed",
+                        campaign=campaign_id, project_id=project_id,
+                        linked=bool(state.get("campaign")))
+            return self.send_json(state)
+        if action == "videos":
+            source = str(body.get("source") or "").strip()
+            problem = source_problem(source) if source else "Provide a video path or URL."
+            if problem:
+                raise campaigns.CampaignError(problem)
+            existing = app.find_duplicate(source)
+            if existing is not None:
+                raise campaigns.CampaignError(
+                    f"This video already has a project ({existing['id']}). Link that "
+                    "project to the campaign instead.")
+            raw = body.get("options") if isinstance(body.get("options"), dict) else {}
+            options = projects.validate_options({**projects.NEW_PROJECT_DEFAULTS,
+                                                 **projects.ai_defaults(raw), **raw,
+                                                 "clip_mode": "story"})
+            state = projects.create_project(app.root, source, options)
+            path = projects.project_path(app.root, state["id"])
+            projects.set_campaign(path, campaign_id)     # before discovery starts
+            app.events.add("created", f"New campaign video: {source}", state["id"])
+            app.enqueue(state["id"], "prepare", reason="campaign-aware discovery")
+            return self.send_json(projects.read_project(path), 201)
+        if action == "discover":
+            project_id = str(body.get("project_id") or "")
+            path = projects.project_path(app.root, project_id)
+            state = projects.read_project(path)
+            if (state.get("campaign") or {}).get("id") != campaign_id:
+                raise campaigns.CampaignError("Link this project to the campaign first.")
+            app.enqueue(project_id, "prepare", reason="campaign-aware discovery")
+            return self.send_json(projects.read_project(path), 202)
         return self.send_json({"error": "Not found."}, 404)
 
     def campaign_upload(self, campaign_id):

@@ -1959,3 +1959,203 @@ button.danger {
     grid-template-columns: 1fr;
   }
 }
+
+/* ------------------------------------------- Campaign requirements (Phase 11) */
+.campaign-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.campaign-tabs [aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.req-badge:empty {
+  display: none;
+}
+.req-badge,
+.req-state,
+.req-chip {
+  font: 10px Consolas, monospace;
+  letter-spacing: 0.5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.req-badge.approved,
+.req-state.approved,
+.req-chip.confirmed {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.req-badge.draft,
+.req-state.draft,
+.req-chip.ambiguous,
+.req-chip.low {
+  color: #e6c46a;
+  border-color: #e6c46a;
+}
+.req-chip.requires_clarification,
+.req-chip.hard {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.req-banner {
+  border-left: 3px solid #e6c46a;
+  padding-left: 10px;
+  margin: 10px 0;
+}
+.req-banner p {
+  margin: 4px 0;
+}
+.req-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.req-count {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--muted);
+}
+.req-count strong {
+  color: var(--ink);
+  font-size: 16px;
+  margin-right: 4px;
+}
+.req-count.conflict strong,
+.req-count.requires_clarification strong {
+  color: var(--danger);
+}
+.req-count.ambiguous strong {
+  color: #e6c46a;
+}
+.req-count.confirmed strong {
+  color: var(--accent);
+}
+.req-view-switch,
+.req-filter-row {
+  margin: 10px 0;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+.req-view-switch label {
+  display: inline-flex;
+  gap: 4px;
+  margin: 0;
+}
+.req-conflict {
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 8px 0;
+}
+.req-conflict.resolved {
+  border-color: var(--line);
+  opacity: 0.8;
+}
+.req-conflict ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.req-section {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 10px 0;
+  padding: 4px 12px 10px;
+}
+.req-section > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 8px 0;
+}
+.req-section > summary .hint {
+  font-weight: 400;
+  margin-left: 8px;
+}
+.req-category {
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+}
+.req-category-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.req-category-head h4 {
+  margin: 4px 0;
+  font-size: 13px;
+}
+.req-unspecified {
+  margin: 2px 0 6px;
+  font-style: italic;
+}
+.req-item {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin: 6px 0;
+  padding: 6px 10px;
+}
+.req-item > summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.req-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.req-value {
+  font-family: Consolas, monospace;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+.req-quote blockquote,
+.req-conflict blockquote {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.req-edit {
+  border-top: 1px dashed var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.req-edit textarea,
+.req-edit input:not([type="checkbox"]) {
+  width: 100%;
+  margin-bottom: 8px;
+}
+.req-edit-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.req-scope {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0 0 8px;
+}
+.req-scope label {
+  display: inline-flex;
+  gap: 4px;
+  margin: 0;
+}
+@media (max-width: 900px) {
+  .req-edit-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}

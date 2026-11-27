@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Campaign requirement interpreter (Phase 11)
+- `campaign_requirements.py`: **Analyze Campaign Brief** reads the original
+  brief and the text of reference documents (TXT/MD/CSV/JSON, DOCX, PPTX,
+  XLSX, PDF; images, video and audio are listed as not read) through the AI
+  Gateway's configured text route (Groq GPT-OSS-20B by default). Long texts
+  are analysed in ~5,000-character parts with the earlier findings as
+  context, sized for the Groq free plan's 8,000 tokens/minute.
+- Versioned schema (`chopify.campaign_requirements` v1) with 36 categories
+  in five sections (identity, clip discovery, video editing, publication,
+  restrictions). Every requirement has an id, category, instruction,
+  normalized value, type (hard/soft/info), verification
+  (automatic/AI-assisted/manual), confidence, the exact quotation (verified
+  against the source; unverifiable quotations are flagged), status and
+  platform scope. Unstated categories are shown as "Unspecified", never
+  guessed. Brief lines no requirement covers become "unclassified" items for
+  review. Contradictions (reported by the AI or different values for
+  single-valued settings, including minimum > maximum duration) are
+  conflicts that block approval.
+- Review screen in Studio (Campaigns -> Requirements): counts, sections,
+  expandable quotations, edit, add, remove, conflict resolution, save
+  (revision-protected) and approval. States: not analyzed, draft awaiting
+  review, approved. Re-analysis never replaces approved requirements; it
+  asks before replacing an edited draft or an approval, and every analysis,
+  approval and replaced draft is kept as a version. Only approved
+  requirements are exposed to later phases (`approved_requirements`).
+- AI answers are cached per text part; an unchanged campaign makes no
+  requests. Rate limits are waited out, malformed answers are retried once,
+  quota exhaustion stops the analysis without changing anything and without
+  switching providers.
+
 ### Campaign workspace (Phase 10)
 - `campaigns.py`: campaign profiles (name, URL, platforms YouTube/TikTok/
   Instagram/X, the original brief stored exactly as pasted, permitted source

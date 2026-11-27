@@ -19,6 +19,7 @@ import webbrowser
 import applog
 import automation
 import campaigns
+import campaign_requirements
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1386,6 +1387,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(ai_studio.overview())
             if parts == ["api", "storage"]:
                 return self.send_json(self.app.storage_overview())
+            if parts[:2] == ["api", "campaigns"] and len(parts) >= 4 and parts[3] == "requirements":
+                try:
+                    if len(parts) == 4:
+                        return self.send_json(campaign_requirements.state(parts[2]))
+                    if len(parts) == 6 and parts[4] == "versions":
+                        return self.send_json(campaign_requirements.version(parts[2], int(parts[5])))
+                except campaigns.CampaignError as exc:
+                    return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) in (2, 3):
                 try:
                     if len(parts) == 2:
@@ -1861,9 +1870,31 @@ class Handler(BaseHTTPRequestHandler):
                 result = campaigns.remove(parts[2], confirm=body.get("confirm") is True)
                 applog.info("campaign.remove", "Campaign removed", campaign=parts[2])
                 return self.send_json(result)
+            if len(parts) == 5 and parts[3] == "requirements":
+                req = campaign_requirements
+                action = parts[4]
+                if action == "analyze":
+                    return self.send_json(req.start(
+                        parts[2], replace_draft=body.get("replace_draft") is True,
+                        force=body.get("force") is True), 202)
+                if action == "save":
+                    return self.send_json(req.save_draft(
+                        parts[2], body.get("requirements"), body.get("conflicts"),
+                        body.get("revision")))
+                if action == "approve":
+                    return self.send_json(req.approve(
+                        parts[2], body.get("revision"),
+                        replace_approved=body.get("replace_approved") is True))
+                if action == "edit-approved":
+                    return self.send_json(req.edit_approved(parts[2]))
+                if action == "discard":
+                    return self.send_json(req.discard_draft(
+                        parts[2], confirm=body.get("confirm") is True))
             if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":
                 return self.send_json(campaigns.remove_asset(
                     parts[2], parts[4], confirm=body.get("confirm") is True))
+        except campaign_requirements.NeedsConfirmation as exc:
+            return self.send_json({"error": str(exc), "needs_confirmation": exc.reason}, 409)
         except campaigns.Conflict as exc:
             return self.send_json({"error": str(exc), "conflict": True}, 409)
         except campaigns.CampaignError as exc:

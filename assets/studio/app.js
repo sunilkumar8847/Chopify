@@ -154,7 +154,9 @@ async function api(path, data, { timeout = state.apiTimeout || API_TIMEOUT_MS } 
       (result && result.error) ||
       `Studio answered with HTTP ${response.status} and no details.`;
     const ref = requestId && response.status >= 500 ? ` (request ${requestId})` : "";
-    throw new ApiError(reason + ref, { status: response.status, requestId });
+    const failure = new ApiError(reason + ref, { status: response.status, requestId });
+    failure.body = result;
+    throw failure;
   }
   return result;
 }
@@ -2880,6 +2882,8 @@ function showCampaignForm(data) {
   $("#campaign-empty").hidden = Boolean(data);
   const form = $("#campaign-form");
   form.hidden = !data;
+  if (!data || data.id !== reqState.campaign) resetRequirements(data);
+  else campaignTab($("#campaign-req").hidden ? "profile" : "requirements");
   renderCampaignList();
   if (!data) return;
   $("#campaign-form-title").textContent = data.name;
@@ -3114,3 +3118,448 @@ $("#cf-ref-files").addEventListener(
 window.addEventListener("beforeunload", (event) => {
   if (state.view === "campaigns" && campaignState.dirty) event.preventDefault();
 });
+
+/* ------------------------------------------------- Campaign requirements
+   Phase 11: Analyze Campaign Brief -> Review -> Approve. The original brief
+   is never changed; only approved requirements are used later. */
+const reqState = { data: null, view: "draft", doc: null, dirty: false, poll: null, campaign: null };
+const REQ_TYPE = { hard: "Hard constraint", soft: "Soft preference", info: "Informational" };
+const REQ_VERIFY = { automatic: "Automatic", ai_assisted: "AI-assisted", manual: "Manual" };
+const REQ_STATUS = { confirmed: "Confirmed", ambiguous: "Ambiguous", requires_clarification: "Requires clarification" };
+
+function campaignTab(name) {
+  const requirements = name === "requirements";
+  $("#tab-profile").setAttribute("aria-selected", String(!requirements));
+  $("#tab-requirements").setAttribute("aria-selected", String(requirements));
+  const open = Boolean(campaignState.current);
+  $("#campaign-form").hidden = requirements || !open;
+  $("#campaign-req").hidden = !requirements || !open;
+}
+$("#tab-profile").addEventListener("click", safe(async () => {
+  if (!(await confirmLeaveRequirements())) return;
+  campaignTab("profile");
+}));
+$("#tab-requirements").addEventListener("click", safe(async () => {
+  if (!(await confirmLeaveCampaign())) return;
+  campaignTab("requirements");
+  await loadRequirements();
+}));
+async function confirmLeaveRequirements() {
+  if (!reqState.dirty) return true;
+  return Boolean(await askDialog({
+    title: "Discard unsaved requirement changes?",
+    body: "Your edits to the requirements are not saved yet.",
+    confirmText: "Discard changes", danger: true,
+  }));
+}
+// Called from showCampaignForm (Phase 10) whenever a campaign is shown.
+function resetRequirements(data) {
+  clearTimeout(reqState.poll);
+  Object.assign(reqState, { data: null, doc: null, dirty: false, view: "draft", campaign: data?.id || null });
+  $("#campaign-tabs").hidden = !data;
+  campaignTab("profile");
+  const summary = data?.requirements_review;
+  const badge = summary?.approved ? "approved" : summary?.draft ? "draft" : "";
+  $("#tab-req-badge").textContent = badge;
+  $("#tab-req-badge").className = `req-badge ${badge}`;
+}
+
+async function loadRequirements() {
+  const id = campaignState.current?.id;
+  if (!id) return;
+  const data = await api(`/api/campaigns/${id}/requirements`);
+  if (campaignState.current?.id !== id) return;
+  reqState.data = data;
+  if (!data.draft) reqState.view = "approved";
+  else if (!data.approved) reqState.view = "draft";
+  const doc = reqState.view === "draft" ? data.draft : data.approved;
+  reqState.doc = doc ? structuredClone(doc) : null;
+  reqState.dirty = false;
+  renderRequirements();
+  if (data.job?.status === "running") pollAnalysis();
+}
+
+function renderRequirements() {
+  const data = reqState.data;
+  const doc = reqState.doc;
+  const editable = reqState.view === "draft" && Boolean(data.draft);
+  const running = data.job?.status === "running";
+  $("#req-route").textContent = data.route;
+  const labels = { not_analyzed: "Not analyzed", draft: "Draft - awaiting review", approved: "Approved" };
+  let stateText = labels[data.status];
+  if (data.approved && data.draft) stateText = `Approved (version ${data.approved.approved_version}) · a new draft is awaiting review`;
+  else if (data.approved) stateText = `Approved · version ${data.approved.approved_version}`;
+  $("#req-state").textContent = stateText;
+  $("#req-state").className = `req-state ${data.status}`;
+  const banner = [];
+  if (data.brief_changed.draft && reqState.view === "draft") banner.push("The brief or reference files changed since this draft was analysed. Analyse again to include the changes.");
+  if (data.brief_changed.approved && reqState.view === "approved") banner.push("The brief changed after these requirements were approved. Analyse it again and approve the new draft when ready.");
+  if (data.approved && data.draft) banner.push("The approved requirements stay in use until you approve the new draft.");
+  if (data.job?.status === "failed") banner.push(`The last analysis failed: ${data.job.error}`);
+  else if (data.job?.status === "done" && data.job.message) banner.push(data.job.message);
+  $("#req-banner").hidden = !banner.length;
+  $("#req-banner").innerHTML = banner.map((b) => `<p>${escapeHTML(b)}</p>`).join("");
+
+  $("#req-analyze").disabled = running;
+  $("#req-analyze").textContent = data.draft || data.approved ? "Analyze again" : "Analyze Campaign Brief";
+  $("#req-save").hidden = !editable;
+  $("#req-save").disabled = !reqState.dirty || running;
+  $("#req-approve").hidden = !editable;
+  $("#req-approve").disabled = running;
+  $("#req-discard").hidden = !editable;
+  $("#req-edit-approved").hidden = !(data.approved && !data.draft);
+  $("#req-dirty").hidden = !reqState.dirty;
+  $("#req-view-switch").hidden = !(data.draft && data.approved);
+  for (const radio of document.querySelectorAll("[name=req-view]")) radio.checked = radio.value === reqState.view;
+  $("#req-filter-row").hidden = !doc;
+
+  if (!doc) {
+    $("#req-counts").innerHTML = "";
+    $("#req-conflicts").innerHTML = "";
+    $("#req-sources").innerHTML = "";
+    $("#req-body").innerHTML = running ? "" :
+      '<p class="muted">Not analyzed yet. Save the campaign brief, then press <strong>Analyze Campaign Brief</strong>.</p>';
+    return;
+  }
+  const reqs = doc.requirements;
+  const open = doc.conflicts.filter((c) => !c.resolved).length;
+  const low = reqs.filter((r) => r.confidence < 0.6).length;
+  const count = (s) => reqs.filter((r) => r.status === s).length;
+  $("#req-counts").innerHTML = `
+    <span class="req-count confirmed"><strong>${count("confirmed")}</strong> confirmed</span>
+    <span class="req-count ambiguous"><strong>${count("ambiguous")}</strong> ambiguous</span>
+    <span class="req-count requires_clarification"><strong>${count("requires_clarification")}</strong> need clarification</span>
+    <span class="req-count conflict"><strong>${open}</strong> open conflict(s)</span>
+    <span class="req-count"><strong>${low}</strong> low confidence</span>
+    <span class="req-count"><strong>${reqs.length}</strong> total</span>`;
+  renderConflicts(doc, editable);
+  renderRequirementSections(doc, editable);
+  const a = doc.analysis || {};
+  const used = (a.sources || []).map((s) => `${escapeHTML(s.name)} (${s.parts} part${s.parts === 1 ? "" : "s"}${s.truncated ? ", truncated" : ""})`);
+  const skipped = (a.skipped || []).map((s) => `<li>${escapeHTML(s.name)}: ${escapeHTML(s.reason)}</li>`).join("");
+  const warnings = (a.warnings || []).map((w) => `<li>${escapeHTML(w)}</li>`).join("");
+  $("#req-sources").innerHTML = `<p>Analysed: ${used.join(", ") || "-"} · ${a.calls ?? 0} AI request(s), ${a.cached_parts ?? 0} reused from cache · route ${escapeHTML(a.route || "")}</p>
+    ${skipped ? `<details><summary>Files not read (${(a.skipped || []).length})</summary><ul>${skipped}</ul></details>` : ""}
+    ${warnings ? `<details><summary>Analysis notes (${(a.warnings || []).length})</summary><ul>${warnings}</ul></details>` : ""}`;
+}
+
+function reqById(id) {
+  return reqState.doc.requirements.find((r) => r.id === id);
+}
+function renderConflicts(doc, editable) {
+  const box = $("#req-conflicts");
+  if (!doc.conflicts.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = `<h3>Conflicts</h3>` + doc.conflicts.map((c) => {
+    const items = c.requirement_ids.map(reqById).filter(Boolean);
+    const list = items.map((r) => `<li><span>${escapeHTML(r.instruction)}</span>
+        ${r.quote ? `<blockquote>${escapeHTML(r.quote)}</blockquote>` : ""}
+        ${editable && !c.resolved && items.length > 1 ? `<button type="button" data-keep="${r.id}" data-conflict="${c.id}">Keep this, remove the others</button>` : ""}</li>`).join("");
+    const quotes = !items.length && c.quotes.length ? `<ul>${c.quotes.map((q) => `<li><blockquote>${escapeHTML(q)}</blockquote></li>`).join("")}</ul>` : "";
+    return `<div class="req-conflict ${c.resolved ? "resolved" : ""}" data-conflict-card="${c.id}">
+      <p><strong>${c.resolved ? "Resolved" : "Conflict"}:</strong> ${escapeHTML(c.reason)}</p>
+      ${list ? `<ul>${list}</ul>` : ""}${quotes}
+      ${c.resolved ? `<p class="hint">${escapeHTML(c.resolution || "Marked as resolved.")}</p>` : ""}
+      ${editable ? (c.resolved
+        ? `<button type="button" data-reopen="${c.id}">Reopen</button>`
+        : `<button type="button" data-both="${c.id}">Both apply / resolved…</button>`) : ""}
+    </div>`;
+  }).join("");
+}
+
+const SECTION_OF = (key) => key.split(".")[0];
+function renderRequirementSections(doc, editable) {
+  const tax = reqState.data.taxonomy;
+  const filter = $("#req-filter").value;
+  const shown = (r) =>
+    filter === "all" ||
+    (filter === "hard" && r.type === "hard") ||
+    (filter === "attention" && (r.status !== "confirmed" || r.confidence < 0.6 || r.edited || !r.quote_found));
+  $("#req-body").innerHTML = tax.sections.map(([section, sectionLabel]) => {
+    const cats = tax.categories.filter((c) => SECTION_OF(c.key) === section);
+    const inSection = doc.requirements.filter((r) => SECTION_OF(r.category) === section);
+    const attention = inSection.filter((r) => r.status !== "confirmed").length;
+    const body = cats.map((cat) => {
+      const items = doc.requirements.filter((r) => r.category === cat.key);
+      const visible = items.filter(shown);
+      if (!items.length && cat.key === "restrictions.unclassified") return "";
+      const rows = visible.map((r) => requirementHTML(r, editable, tax)).join("");
+      return `<div class="req-category">
+        <div class="req-category-head"><h4>${escapeHTML(cat.label)}</h4>
+          ${editable ? `<button type="button" data-add="${cat.key}">＋ Add</button>` : ""}</div>
+        ${items.length ? rows || '<p class="muted">Hidden by the filter.</p>' : '<p class="muted req-unspecified">Unspecified - the brief does not say.</p>'}
+      </div>`;
+    }).join("");
+    return `<details class="req-section" open><summary>${escapeHTML(sectionLabel)}
+      <span class="hint">${inSection.length} requirement(s)${attention ? ` · ${attention} need attention` : ""}</span></summary>${body}</details>`;
+  }).join("");
+}
+function chip(cls, text) {
+  return `<span class="req-chip ${cls}">${escapeHTML(text)}</span>`;
+}
+function valueText(value) {
+  return Array.isArray(value) ? value.join(" ") : String(value ?? "");
+}
+function requirementHTML(r, editable, tax) {
+  const quoteNote = r.quote_found === "exact" ? "" : r.quote_found === "approximate"
+    ? '<p class="hint">Closest matching line of the source (the AI quoted it slightly differently).</p>'
+    : r.quote ? '<p class="error">This quotation was not found in the source text.</p>' : '<p class="hint">No quotation.</p>';
+  const head = `<summary>${chip(r.status, REQ_STATUS[r.status])}${chip(r.type, REQ_TYPE[r.type])}
+      ${chip("verify", REQ_VERIFY[r.verification])}${chip(r.confidence < 0.6 ? "low" : "conf", `${Math.round(r.confidence * 100)}%`)}
+      ${r.applies_to.length ? chip("scope", r.applies_to.map(platformLabel).join(", ")) : ""}
+      ${r.origin === "user" ? chip("user", "Added by you") : r.edited ? chip("user", "Edited") : ""}
+      <span class="req-text">${escapeHTML(r.instruction)}</span>
+      <span class="req-value">${escapeHTML(valueText(r.value))}</span></summary>`;
+  const quote = `<div class="req-quote"><strong>Original quotation</strong> <span class="hint">(${escapeHTML(r.source.name)})</span>
+      ${r.quote ? `<blockquote>${escapeHTML(r.quote)}</blockquote>` : ""}${quoteNote}
+      ${r.notes.length ? `<ul class="hint">${r.notes.map((n) => `<li>${escapeHTML(n)}</li>`).join("")}</ul>` : ""}</div>`;
+  if (!editable) return `<details class="req-item" data-req="${r.id}">${head}${quote}</details>`;
+  const options = (map, current) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${k === current ? "selected" : ""}>${escapeHTML(v)}</option>`).join("");
+  const categories = tax.categories.map((c) => `<option value="${c.key}" ${c.key === r.category ? "selected" : ""}>${escapeHTML(c.label)}</option>`).join("");
+  const scopes = ["youtube", "tiktok", "instagram", "x"].map((p) => `<label><input type="checkbox" data-field="applies_to" value="${p}" ${r.applies_to.includes(p) ? "checked" : ""} /> ${platformLabel(p)}</label>`).join("");
+  return `<details class="req-item" data-req="${r.id}">${head}${quote}
+    <div class="req-edit">
+      <label>Instruction<textarea data-field="instruction" rows="2">${escapeHTML(r.instruction)}</textarea></label>
+      <label>Normalized value<input data-field="value" value="${escapeHTML(valueText(r.value))}" /></label>
+      <div class="req-edit-row">
+        <label>Category<select data-field="category">${categories}</select></label>
+        <label>Type<select data-field="type">${options(REQ_TYPE, r.type)}</select></label>
+        <label>Verification<select data-field="verification">${options(REQ_VERIFY, r.verification)}</select></label>
+        <label>Status<select data-field="status">${options(REQ_STATUS, r.status)}</select></label>
+      </div>
+      <label>Quotation from the brief (optional for your own requirements)<textarea data-field="quote" rows="2">${escapeHTML(r.quote)}</textarea></label>
+      <fieldset class="req-scope"><legend>Applies only to (none = every platform)</legend>${scopes}</fieldset>
+      <button type="button" class="danger" data-remove="${r.id}">Remove requirement</button>
+    </div></details>`;
+}
+
+function markReqDirty() {
+  reqState.dirty = true;
+  $("#req-dirty").hidden = false;
+  $("#req-save").disabled = false;
+}
+// Field edits update the working copy without re-rendering (keeps focus).
+$("#req-body").addEventListener("change", (event) => {
+  const field = event.target.dataset.field;
+  const row = event.target.closest("[data-req]");
+  if (!field || !row) return;
+  const r = reqById(row.dataset.req);
+  if (field === "applies_to") {
+    r.applies_to = [...row.querySelectorAll('[data-field="applies_to"]:checked')].map((b) => b.value);
+  } else {
+    r[field] = event.target.value;
+  }
+  if (field === "category") renderRequirements();
+  markReqDirty();
+});
+$("#req-body").addEventListener("input", (event) => {
+  const field = event.target.dataset.field;
+  const row = event.target.closest("[data-req]");
+  if (!field || !row || field === "applies_to") return;
+  reqById(row.dataset.req)[field] = event.target.value;
+  markReqDirty();
+});
+$("#req-body").addEventListener("click", safe(async (event) => {
+  const add = event.target.closest("[data-add]");
+  const remove = event.target.closest("[data-remove]");
+  if (add) {
+    const id = `new_${Date.now().toString(36)}`;
+    reqState.doc.requirements.push({
+      id, category: add.dataset.add, instruction: "New requirement", value: "", type: "hard",
+      verification: "manual", confidence: 1, quote: "", quote_found: false, applies_to: [],
+      source: { id: "brief", name: "Campaign brief" }, status: "confirmed", origin: "user",
+      edited: true, notes: [],
+    });
+    markReqDirty();
+    renderRequirements();
+    const row = document.querySelector(`[data-req="${id}"]`);
+    row.open = true;
+    row.querySelector('[data-field="instruction"]').select();
+  } else if (remove) {
+    const r = reqById(remove.dataset.remove);
+    const ok = await askDialog({
+      title: "Remove this requirement?",
+      body: `"${r.instruction}" is removed from the draft when you save (it stays in the version history).`,
+      confirmText: "Remove", danger: true,
+    });
+    if (!ok) return;
+    reqState.doc.requirements = reqState.doc.requirements.filter((x) => x.id !== r.id);
+    markReqDirty();
+    renderRequirements();
+  }
+}));
+$("#req-conflicts").addEventListener("click", safe(async (event) => {
+  const keep = event.target.closest("[data-keep]");
+  const both = event.target.closest("[data-both]");
+  const reopen = event.target.closest("[data-reopen]");
+  const doc = reqState.doc;
+  if (keep) {
+    const conflict = doc.conflicts.find((c) => c.id === keep.dataset.conflict);
+    const kept = reqById(keep.dataset.keep);
+    const drop = conflict.requirement_ids.filter((id) => id !== kept.id);
+    doc.requirements = doc.requirements.filter((r) => !drop.includes(r.id));
+    conflict.requirement_ids = [kept.id];
+    conflict.resolved = true;
+    conflict.resolution = `Kept: ${kept.instruction}`;
+  } else if (both) {
+    const note = await askDialog({
+      title: "Mark this conflict as resolved",
+      input: { label: "How is it resolved? (for example: both apply on different platforms)", placeholder: "Both apply" },
+      confirmText: "Mark resolved",
+      validate: (v) => (v ? "" : "Describe the resolution."),
+    });
+    if (!note) return;
+    const conflict = doc.conflicts.find((c) => c.id === both.dataset.both);
+    conflict.resolved = true;
+    conflict.resolution = note;
+  } else if (reopen) {
+    const conflict = doc.conflicts.find((c) => c.id === reopen.dataset.reopen);
+    conflict.resolved = false;
+    conflict.resolution = null;
+  } else return;
+  markReqDirty();
+  renderRequirements();
+}));
+$("#req-filter").addEventListener("change", () => renderRequirements());
+for (const radio of document.querySelectorAll("[name=req-view]")) {
+  radio.addEventListener("change", safe(async () => {
+    if (!(await confirmLeaveRequirements())) {
+      renderRequirements();
+      return;
+    }
+    reqState.view = radio.value;
+    const doc = reqState.view === "draft" ? reqState.data.draft : reqState.data.approved;
+    reqState.doc = doc ? structuredClone(doc) : null;
+    reqState.dirty = false;
+    renderRequirements();
+  }));
+}
+function reqError(message) {
+  $("#req-error").textContent = message;
+  $("#req-error").hidden = !message;
+}
+async function saveRequirements() {
+  const id = campaignState.current.id;
+  const doc = reqState.doc;
+  const draft = await api(`/api/campaigns/${id}/requirements/save`, {
+    revision: doc.revision,
+    requirements: doc.requirements.map((r) => ({ ...r, id: r.id.startsWith("new_") ? null : r.id })),
+    conflicts: doc.conflicts.map((c) => ({ id: c.id, resolved: c.resolved, resolution: c.resolution })),
+  });
+  reqState.dirty = false;
+  await loadRequirements();
+  return draft;
+}
+$("#req-save").addEventListener("click", safe(async () => {
+  reqError("");
+  try {
+    await saveRequirements();
+    notice("Requirements saved.");
+  } catch (error) {
+    reqError(error.message);
+  }
+}));
+$("#req-approve").addEventListener("click", safe(async () => {
+  reqError("");
+  try {
+    if (reqState.dirty) await saveRequirements();
+    const doc = reqState.data.draft;
+    const open = doc.conflicts.filter((c) => !c.resolved).length;
+    if (open) return reqError(`Resolve the ${open} conflict(s) before approving.`);
+    const unclear = doc.requirements.filter((r) => r.status !== "confirmed").length;
+    const ok = await askDialog({
+      title: "Approve these requirements?",
+      html: `<p>${doc.requirements.length} requirement(s) become the approved campaign requirements used by later steps.</p>
+        ${unclear ? `<p class="error">${unclear} requirement(s) are still ambiguous or need clarification.</p>` : ""}`,
+      confirmText: "Approve",
+    });
+    if (!ok) return;
+    const id = campaignState.current.id;
+    let replace = false;
+    for (;;) {
+      try {
+        await api(`/api/campaigns/${id}/requirements/approve`, { revision: doc.revision, replace_approved: replace });
+        break;
+      } catch (error) {
+        if (error.body?.needs_confirmation !== "approved_exists" || replace) throw error;
+        const yes = await askDialog({ title: "Replace the approved requirements?", body: error.message, confirmText: "Replace", danger: true });
+        if (!yes) return;
+        replace = true;
+      }
+    }
+    reqState.view = "approved";
+    await loadRequirements();
+    await loadCampaignList();
+    notice("Requirements approved.");
+  } catch (error) {
+    reqError(error.message);
+  }
+}));
+$("#req-edit-approved").addEventListener("click", safe(async () => {
+  await api(`/api/campaigns/${campaignState.current.id}/requirements/edit-approved`, {});
+  reqState.view = "draft";
+  await loadRequirements();
+}));
+$("#req-discard").addEventListener("click", safe(async () => {
+  const ok = await askDialog({
+    title: "Discard this draft?",
+    body: "The draft is removed from review (a copy stays in the version history). Approved requirements are not affected.",
+    confirmText: "Discard draft", danger: true,
+  });
+  if (!ok) return;
+  await api(`/api/campaigns/${campaignState.current.id}/requirements/discard`, { confirm: true });
+  reqState.view = "approved";
+  await loadRequirements();
+}));
+$("#req-analyze").addEventListener("click", safe(async () => {
+  reqError("");
+  if (campaignState.dirty) return reqError("Save the campaign profile first, so the analysis reads your latest brief.");
+  if (!(await confirmLeaveRequirements())) return;
+  const id = campaignState.current.id;
+  let replace = false;
+  for (;;) {
+    try {
+      await api(`/api/campaigns/${id}/requirements/analyze`, { replace_draft: replace });
+      break;
+    } catch (error) {
+      if (error.body?.needs_confirmation !== "draft_modified" || replace) return reqError(error.message);
+      const yes = await askDialog({ title: "Replace your edited draft?", body: error.message, confirmText: "Analyse again", danger: true });
+      if (!yes) return;
+      replace = true;
+    }
+  }
+  await loadRequirements();
+  pollAnalysis();
+}));
+function pollAnalysis() {
+  clearTimeout(reqState.poll);
+  const id = campaignState.current?.id;
+  const progress = $("#req-progress");
+  const tick = async () => {
+    if (campaignState.current?.id !== id) return;
+    let data;
+    try {
+      data = await api(`/api/campaigns/${id}/requirements`);
+    } catch (error) {
+      progress.textContent = error.message;
+      reqState.poll = setTimeout(tick, 3000);
+      return;
+    }
+    const job = data.job;
+    if (job?.status === "running") {
+      progress.hidden = false;
+      progress.textContent = `${job.message}${job.total ? ` · ${job.done} of ${job.total} parts` : ""}…`;
+      reqState.data = { ...reqState.data, job };
+      $("#req-analyze").disabled = true;
+      reqState.poll = setTimeout(tick, 1500);
+      return;
+    }
+    progress.hidden = true;
+    if (job?.status === "done") reqState.view = data.draft ? "draft" : "approved";
+    await loadRequirements();
+    await loadCampaignList();
+  };
+  tick();
+}

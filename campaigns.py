@@ -295,6 +295,9 @@ def duplicate(campaign_id):
         copy["revision"] = 2
         copy["updated"] = time.time()
         _write_json(folder / "campaign.json", copy)
+        import campaign_requirements          # Phase 11: drafts, approvals and versions too
+        campaign_requirements.copy_to(campaign_id, copy["id"], mapping)
+        copy = load(copy["id"])
     return copy
 
 

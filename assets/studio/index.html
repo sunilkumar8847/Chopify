@@ -66,6 +66,52 @@
             <p id="campaign-empty" class="panel muted">
               Create a campaign, or choose one on the left.
             </p>
+            <div id="campaign-tabs" class="campaign-tabs" role="tablist" hidden>
+              <button type="button" role="tab" id="tab-profile" aria-selected="true">Profile</button>
+              <button type="button" role="tab" id="tab-requirements" aria-selected="false">
+                Requirements <span id="tab-req-badge" class="req-badge"></span>
+              </button>
+            </div>
+            <section id="campaign-req" class="panel campaign-req" aria-labelledby="req-title" hidden>
+              <div class="panel-title">
+                <h2 id="req-title">Campaign requirements</h2>
+                <span id="req-state" class="req-state"></span>
+              </div>
+              <p class="hint">
+                Chopify reads the brief and the text of reference documents with the AI route
+                <strong id="req-route"></strong>, lists every instruction with its quotation, and
+                waits for your approval. Only approved requirements are used by later steps.
+              </p>
+              <div id="req-banner" class="req-banner" role="status" hidden></div>
+              <div id="req-counts" class="req-counts" aria-live="polite"></div>
+              <div class="campaign-actions">
+                <button id="req-analyze" type="button" class="primary">Analyze Campaign Brief</button>
+                <button id="req-save" type="button" hidden>Save changes</button>
+                <button id="req-approve" type="button" hidden>Approve requirements</button>
+                <button id="req-edit-approved" type="button" hidden>Edit approved requirements</button>
+                <button id="req-discard" type="button" class="danger" hidden>Discard draft…</button>
+                <span id="req-dirty" class="hint" hidden>Unsaved changes</span>
+              </div>
+              <p id="req-progress" class="hint" aria-live="polite" hidden></p>
+              <p id="req-error" class="error" role="alert" hidden></p>
+              <div id="req-view-switch" class="req-view-switch" hidden>
+                Showing:
+                <label><input type="radio" name="req-view" value="draft" checked /> Draft</label>
+                <label><input type="radio" name="req-view" value="approved" /> Approved</label>
+              </div>
+              <div id="req-filter-row" class="req-filter-row" hidden>
+                <label>Show
+                  <select id="req-filter">
+                    <option value="all">All requirements</option>
+                    <option value="attention">Needs attention (ambiguous, unclear, low confidence, edited)</option>
+                    <option value="hard">Hard constraints only</option>
+                  </select>
+                </label>
+              </div>
+              <div id="req-conflicts"></div>
+              <div id="req-body"></div>
+              <div id="req-sources" class="hint"></div>
+            </section>
             <form id="campaign-form" class="panel campaign-form" novalidate hidden>
               <div class="panel-title">
                 <h2 id="campaign-form-title">Campaign</h2>

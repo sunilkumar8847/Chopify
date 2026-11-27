@@ -128,6 +128,25 @@ when you prefer to keep everything offline.
   and description templates, a daily limit and a minimum score. Every upload
   is verified afterwards; consent can be withdrawn at any time.
 
+### Campaigns
+- **Campaign workspace**: profiles with the original brief, platforms,
+  permitted sources, logo and reference files, stored outside the repository.
+- **AI requirement interpreter**: the brief becomes structured, quoted
+  requirements (hard/soft/info, how to verify, confidence) with conflict
+  detection, a review screen and an approval step.
+- **Campaign-aware discovery**: Story mode ranks moments by campaign fit,
+  with matched/unmet requirements and real transcript evidence.
+- **Edit and brand**: campaign logo (position, size, timing, transparency
+  kept), on-screen text, aspect ratio and resolution from the requirements.
+- **Compliance checker**: each rendered clip is checked against the
+  requirements - measured (duration, format, logo frames), OCR, post
+  metadata, AI from the transcript, and manual items - with fixes.
+- **Publishing and tracking**: campaign metadata, YouTube upload through the
+  existing queue, export packages for TikTok/Instagram/X, published URLs,
+  submission and review status, and a publishing history.
+
+See [docs/CAMPAIGNS.md](docs/CAMPAIGNS.md).
+
 ### Projects and storage
 - **Readable project names** taken from the video title or file name, with
   **rename**.
@@ -405,6 +424,7 @@ five-source stress testing and Studio start-up checks.
 | Document | About |
 |---|---|
 | [docs/WORKFLOWS.md](docs/WORKFLOWS.md) | Day-to-day workflows in Studio |
+| [docs/CAMPAIGNS.md](docs/CAMPAIGNS.md) | Campaign workflow: requirements, discovery, branding, compliance, publishing |
 | [docs/AI.md](docs/AI.md) | AI Gateway, providers, privacy and spending controls |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture of the pipeline, scheduler and live system |
 | [docs/YOUTUBE.md](docs/YOUTUBE.md) | YouTube connection, publishing, quotas |

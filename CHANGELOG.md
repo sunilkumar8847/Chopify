@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Campaign production (Phases 12-15)
+- Phase 12 - campaign-aware discovery: projects link to a campaign; Story
+  mode ranks moments by campaign fit and requirement coverage, with
+  validated requirement ids and real transcript evidence; campaign length
+  rules; separate cache.
+- Phase 13 - editing and branding: render settings derived from the
+  requirements (aspect, resolution, logo position/size/timing, on-screen
+  text), campaign logo with aspect ratio and transparency kept, banner and
+  intro/outro text, campaign resolution; settings in the render cache key;
+  no partial files after failures or cancellation.
+- Phase 14 - compliance checker on the rendered file: ffprobe, full decode,
+  logo frame comparison, OCR, post metadata, transcript-only AI checks and
+  manual items; Pass / Needs Fix / Manual Check / Not Specified / Unable to
+  Verify with evidence and fixes; stale detection.
+- Phase 15 - publishing and tracking: campaign metadata, YouTube through the
+  existing upload queue, export packages for TikTok/Instagram/X, URL
+  recording, submission and user-entered review, publishing history.
+- Studio: Campaigns -> Production tab. Docs: docs/CAMPAIGNS.md.
+
 ### Campaign requirement interpreter (Phase 11)
 - `campaign_requirements.py`: **Analyze Campaign Brief** reads the original
   brief and the text of reference documents (TXT/MD/CSV/JSON, DOCX, PPTX,

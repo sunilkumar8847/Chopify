@@ -3819,6 +3819,10 @@ function clipPoster(p, clip) {
   return `/media/${p.id}/clips/${encodeURIComponent(clip.name.replace(/\.mp4$/, ".png"))}`;
 }
 function renderClipsPanel(data) {
+  const active = document.activeElement;
+  if (active && $("#prod-clips").contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+    return;                       // the user is typing: the next refresh redraws it
+  }
   const clips = data.projects.flatMap((p) => p.clips.map((clip) => ({ p, clip })));
   $("#prod-clips").innerHTML = `<h3>Campaign clips (${clips.length})</h3>` + (clips.length
     ? clips.sort((a, b) => b.clip.modified - a.clip.modified).map(({ p, clip }) => {
@@ -3923,3 +3927,168 @@ async function productionClickLater(event) {
   }
   if (typeof productionClickPublish === "function") await productionClickPublish(event);
 }
+
+/* Phase 15: publishing (existing YouTube queue / manual export) and tracking. */
+const PUB_STATE = { queued: "Queued", uploading: "Uploading", uploaded: "Published on YouTube",
+  failed: "Upload failed", quota_wait: "Waiting for YouTube quota", cancelled: "Cancelled", draft: "Draft",
+  ready_for_manual_upload: "Ready for manual upload", published: "Published (recorded manually)" };
+const SUB_LABEL = { not_started: "Not submitted", pending: "Submission pending", submitted: "Submitted to the campaign" };
+function publishHTML(data, p, clip) {
+  const t = clip.tracking;
+  const key = `${p.id}/${clip.name}`;
+  if (!t) {
+    return `<div class="prod-publish"><h4>Publish</h4>
+      <button type="button" data-pub-prepare="${escapeHTML(key)}">Prepare publishing</button>
+      <span class="hint">Drafts the title and description from the campaign. Nothing is uploaded.</span></div>`;
+  }
+  const meta = t.metadata;
+  const platforms = data.publishing.platforms;
+  const yt = t.publications.find((x) => x.platform === "youtube" && x.mode === "api");
+  const locked = yt && ["queued", "uploading", "uploaded"].includes(yt.state);
+  const pubs = t.publications.map((x) => `<li><strong>${escapeHTML(platforms[x.platform])}</strong>
+      (${x.mode === "api" ? "uploaded by Chopify" : "manual"}): ${escapeHTML(PUB_STATE[x.state] || x.state)}
+      ${x.state === "uploading" && x.progress != null ? ` ${Math.round(x.progress * 100)}%` : ""}
+      ${x.url ? ` · <a href="${escapeHTML(x.url)}" target="_blank" rel="noopener">${escapeHTML(x.url)}</a> <button type="button" data-copy="${escapeHTML(x.url)}">Copy URL</button>` : ""}
+      ${x.published_at ? ` · ${new Date(x.published_at * 1000).toLocaleString()}` : ""}
+      ${x.error ? `<br /><span class="error">${escapeHTML(x.error)}</span>` : ""}
+      ${x.package ? `<br /><span class="hint">Package: ${escapeHTML(x.package)}</span>` : ""}</li>`).join("");
+  const platform = t.platform || "youtube";
+  const youtubePanel = platform === "youtube" ? (data.youtube.connected
+    ? `<label>Visibility<select data-pub-privacy="${escapeHTML(key)}">${data.publishing.privacy.map((v) => `<option value="${v}" ${v === meta.privacy ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+       <button type="button" class="primary" data-pub-youtube="${escapeHTML(key)}" ${locked ? "disabled" : ""}>Publish to YouTube…</button>
+       ${yt && ["queued", "quota_wait", "failed"].includes(yt.state) ? `<button type="button" data-pub-cancel="${escapeHTML(key)}">Cancel upload</button>` : ""}
+       ${yt && ["failed", "quota_wait"].includes(yt.state) ? `<button type="button" data-pub-retry="${escapeHTML(key)}">Retry</button>` : ""}
+       <span class="hint">Channel: ${escapeHTML(data.youtube.channel?.title || "connected")}. Scheduling is not supported by Chopify's YouTube integration; uploads start now (as ${escapeHTML(meta.privacy)}).</span>`
+    : `<p class="req-banner">YouTube is not connected${data.youtube.client_configured ? "" : " (no OAuth client file yet)"}. Open a project's YouTube panel to connect your channel; nothing is uploaded until then.${data.youtube.error ? ` ${escapeHTML(data.youtube.error)}` : ""}</p>`)
+    : `<button type="button" data-pub-export="${escapeHTML(key)}">Prepare ${escapeHTML(platforms[platform])} export package</button>
+       <span class="hint">Chopify has no official ${escapeHTML(platforms[platform])} upload integration: publish manually, then record the URL.</span>`;
+  const anyUrl = t.publications.find((x) => x.url)?.url;
+  const reviewOptions = { pending: "External review pending", accepted: "Accepted", rejected: "Rejected", changes_requested: "Changes requested" };
+  return `<div class="prod-publish" data-pub="${escapeHTML(key)}"><h4>Publish</h4>
+    ${t.metadata_notes?.length ? `<ul class="hint">${t.metadata_notes.map((n) => `<li>${escapeHTML(n)}</li>`).join("")}</ul>` : ""}
+    <div class="prod-grid">
+      <label>Title<input data-meta="title" maxlength="100" value="${escapeHTML(meta.title)}" ${locked ? "disabled" : ""} /></label>
+      <label>Hashtags (YouTube)<input data-meta="hashtags" value="${escapeHTML((meta.hashtags || []).join(" "))}" ${locked ? "disabled" : ""} /></label>
+      <label>Platform<select data-meta="platform" ${locked ? "disabled" : ""}>${Object.entries(platforms).map(([k, v]) => `<option value="${k}" ${k === platform ? "selected" : ""}>${escapeHTML(v)}${data.publishing.api_platforms.includes(k) ? "" : " (manual)"}</option>`).join("")}</select></label>
+    </div>
+    <label>Description / caption<textarea data-meta="description" rows="4" ${locked ? "disabled" : ""}>${escapeHTML(meta.description)}</textarea></label>
+    <div class="campaign-actions">
+      <button type="button" data-pub-save="${escapeHTML(key)}" ${locked ? "disabled" : ""}>Save metadata</button>
+      <button type="button" data-copy-field="description">Copy caption</button>
+      <button type="button" data-pub-regenerate="${escapeHTML(key)}" ${locked ? "disabled" : ""}>Draft again from the campaign</button>
+    </div>
+    <div class="campaign-actions">${youtubePanel}</div>
+    ${pubs ? `<ul>${pubs}</ul>` : ""}
+    ${platform !== "youtube" || (yt && yt.state !== "uploaded") ? "" : ""}
+    <div class="prod-add"><label>Published URL (manual or elsewhere)
+      <input data-record-url="${escapeHTML(key)}" placeholder="https://…" /></label>
+      <button type="button" data-pub-record="${escapeHTML(key)}">Save URL</button></div>
+    <h4>Campaign submission</h4>
+    <p>${escapeHTML(SUB_LABEL[t.submission.status])}${t.submission.submitted_at ? ` · ${new Date(t.submission.submitted_at * 1000).toLocaleString()}` : ""}
+      · ${escapeHTML(t.stage.review_label)}${t.review.note ? `: ${escapeHTML(t.review.note)}` : ""}</p>
+    <div class="campaign-actions">
+      ${data.publishing.campaign_url ? `<a href="${escapeHTML(data.publishing.campaign_url)}" target="_blank" rel="noopener">Open campaign submission page</a>` : '<span class="hint">No campaign URL in the profile.</span>'}
+      ${anyUrl ? `<button type="button" data-copy="${escapeHTML(anyUrl)}">Copy published URL</button>` : ""}
+      ${t.submission.status !== "submitted" ? `<button type="button" data-pub-submitted="${escapeHTML(key)}" ${anyUrl ? "" : "disabled"}>Mark submission done</button>` : ""}
+    </div>
+    ${t.submission.status === "submitted" ? `<div class="prod-add"><label>External review result (from the campaign)
+      <select data-review="${escapeHTML(key)}">${Object.entries(reviewOptions).map(([k, v]) => `<option value="${k}" ${k === t.review.status ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+      <label>Note<input data-review-note="${escapeHTML(key)}" value="${escapeHTML(t.review.note || "")}" /></label>
+      <button type="button" data-pub-review="${escapeHTML(key)}">Save review result</button></div>` : ""}
+  </div>`;
+}
+function renderHistoryPanel(data) {
+  const rows = data.history.map((h) => {
+    const s = h.stage;
+    const pub = s.published.map((x) => `<a href="${escapeHTML(x.url)}" target="_blank" rel="noopener">${escapeHTML(data.publishing.platforms[x.platform])}</a>`).join(", ");
+    return `<tr><td>${escapeHTML(h.title || h.clip)}${h.clip_exists ? "" : ' <span class="error">(file missing)</span>'}</td>
+      <td>${s.render_completed ? "✓" : "-"}</td><td>${escapeHTML(s.compliance || "-")}${s.compliance_stale ? " (out of date)" : ""}</td>
+      <td>${pub || (s.publication_pending ? "pending" : s.publication_failed ? "failed" : "-")}</td>
+      <td>${escapeHTML(SUB_LABEL[s.submission])}</td><td>${escapeHTML(s.review_label)}</td>
+      <td class="hint">${new Date((h.updated || h.created) * 1000).toLocaleString()}</td></tr>`;
+  }).join("");
+  $("#prod-history").innerHTML = `<h3>Publishing history</h3>` + (rows
+    ? `<div class="prod-history"><table><thead><tr><th>Clip</th><th>Rendered</th><th>Compliance</th><th>Published</th><th>Submission</th><th>Review</th><th>Updated</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : '<p class="muted">Nothing published for this campaign yet.</p>');
+}
+function pubFields(key) {
+  const box = document.querySelector(`[data-pub="${CSS.escape(key)}"]`);
+  const get = (name) => box.querySelector(`[data-meta="${name}"]`).value;
+  return {
+    platform: get("platform"),
+    metadata: { title: get("title"), description: get("description"),
+      hashtags: get("hashtags").split(/[\s,]+/).map((x) => x.replace(/^#/, "")).filter(Boolean),
+      privacy: box.querySelector("[data-pub-privacy]")?.value },
+  };
+}
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    notice("Copied.");
+  } catch {
+    await askDialog({ title: "Copy this", input: { label: "Select and copy", value: text }, confirmText: "Done" });
+  }
+}
+async function productionClickPublish(event) {
+  const id = campaignState.current.id;
+  const t = event.target;
+  const on = (attr) => t.closest(`[${attr}]`)?.getAttribute(attr);
+  let key;
+  if ((key = on("data-copy"))) return copyText(key);
+  if (t.closest("[data-copy-field]")) {
+    const box = t.closest("[data-pub]");
+    return copyText(box.querySelector('[data-meta="description"]').value);
+  }
+  if ((key = on("data-pub-prepare")) || (key = on("data-pub-regenerate"))) {
+    const [project, ...rest] = key.split("/");
+    if (on("data-pub-regenerate") && !(await askDialog({ title: "Draft the metadata again?", body: "Your edits to the title and description are replaced by a new draft from the campaign.", confirmText: "Draft again" }))) return;
+    await api(`/api/campaigns/${id}/publish/prepare`, { project_id: project, clip: rest.join("/"), regenerate: Boolean(on("data-pub-regenerate")) });
+  } else if ((key = on("data-pub-save"))) {
+    const f = pubFields(key);
+    await api(`/api/campaigns/${id}/publish/metadata`, { key, metadata: f.metadata, platform: f.platform });
+    notice("Metadata saved.");
+  } else if ((key = on("data-pub-youtube"))) {
+    const f = pubFields(key);
+    const ok = await askDialog({
+      title: "Upload this clip to YouTube?",
+      html: `<p>"${escapeHTML(f.metadata.title)}" is uploaded to your connected channel as <strong>${escapeHTML(f.metadata.privacy)}</strong>.</p><p class="hint">The saved title and description are used. Uploads continue in the background and resume after a restart.</p>`,
+      confirmText: "Upload to YouTube",
+    });
+    if (!ok) return;
+    await api(`/api/campaigns/${id}/publish/metadata`, { key, metadata: f.metadata, platform: "youtube" });
+    await api(`/api/campaigns/${id}/publish/youtube`, { key, privacy: f.metadata.privacy, confirm: true });
+    notice("Upload queued.");
+  } else if ((key = on("data-pub-cancel"))) {
+    await api(`/api/campaigns/${id}/publish/cancel`, { key });
+  } else if ((key = on("data-pub-retry"))) {
+    await api(`/api/campaigns/${id}/publish/retry`, { key });
+  } else if ((key = on("data-pub-export"))) {
+    const f = pubFields(key);
+    await api(`/api/campaigns/${id}/publish/metadata`, { key, metadata: f.metadata, platform: f.platform });
+    const result = await api(`/api/campaigns/${id}/publish/export`, { key, platform: f.platform });
+    await askDialog({ title: `${result.package.platform_name} package ready`,
+      html: `<p>Upload <code>${escapeHTML(result.package.video)}</code> to ${escapeHTML(result.package.platform_name)} and paste this caption:</p><pre class="prod-caption">${escapeHTML(result.package.caption)}</pre><p class="hint">Saved as a text file next to the project's clips. Then record the post URL here.</p>`,
+      confirmText: "Done" });
+  } else if ((key = on("data-pub-record"))) {
+    const box = t.closest("[data-pub]");
+    const url = box.querySelector("[data-record-url]").value.trim();
+    await api(`/api/campaigns/${id}/publish/record`, { key, platform: pubFields(key).platform, url });
+    notice("Published URL saved.");
+  } else if ((key = on("data-pub-submitted"))) {
+    const ok = await askDialog({ title: "Mark the campaign submission as done?", body: "Record this after you submitted the published URL on the campaign's page. The review result stays pending until you enter it.", confirmText: "Mark submitted" });
+    if (!ok) return;
+    await api(`/api/campaigns/${id}/publish/submission`, { key, status: "submitted" });
+  } else if ((key = on("data-pub-review"))) {
+    const box = t.closest("[data-pub]");
+    await api(`/api/campaigns/${id}/publish/review`, { key, status: box.querySelector("[data-review]").value, note: box.querySelector("[data-review-note]").value });
+    notice("Review result saved.");
+  } else {
+    return;
+  }
+  await loadProduction();
+}
+const productionBusyCompliance = productionBusy;
+productionBusy = function (data) {
+  return productionBusyCompliance(data) || data.projects.some((p) => p.clips.some((c) =>
+    (c.tracking?.publications || []).some((x) => ["queued", "uploading"].includes(x.state))));
+};

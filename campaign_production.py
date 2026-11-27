@@ -113,6 +113,12 @@ def _clip_view(root, campaign_id, project_id, c, uploads, tracking):
                 start=c["meta"].get("start"), end=c["meta"].get("end"),
                 title=c["meta"].get("title"), campaign=c["meta"].get("campaign"),
                 compliance=compliance_summary(root, campaign_id, project_id, c, publication))
+    if record:
+        import campaign_publish
+        view["tracking"] = {**record, "stage": campaign_publish.stage(
+            record, view["compliance"]["report"], True)}
+    else:
+        view["tracking"] = None
     return view
 
 

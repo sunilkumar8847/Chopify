@@ -172,3 +172,95 @@ connection, malformed answers) give Unable to Verify with the reason.
 |---|---|---|
 | POST | `/api/campaigns/<id>/compliance` | `{project_id, clip}`: start a check (background) |
 | GET | `/api/campaigns/<id>/production` | includes each clip's report, stale flag and running check |
+
+## Phase 15: publishing and submission tracking
+
+Each campaign clip has a **Publish** block:
+
+1. **Prepare publishing** drafts the title (the candidate's title), the
+   description (the profile's caption template with `{title}`, `{campaign}`,
+   `{mentions}`, `{hashtags}`, `{url}`; otherwise the title plus required
+   mentions) and the YouTube hashtags. Required mentions and hashtags are
+   added where the edit settings put them (description, unless they are
+   burned in). A privacy requirement (`public`, `unlisted`, `private`) sets
+   the visibility; caption-format requirements are shown as notes. Edit
+   anything and **Save metadata**. Nothing is uploaded.
+2. Choose the **platform**:
+   * **YouTube** - uses the existing OAuth account and upload queue. **Publish
+     to YouTube…** asks for confirmation, then queues an approved upload:
+     progress, retries, quota waits, cancellation of waiting uploads, and
+     resumption after a restart are the queue's own features. The same video
+     file can never be uploaded twice (SHA-256), and repeated clicks are
+     refused. The published URL (`youtube.com/shorts/<id>`) and time are
+     stored. Without a connected channel the block says so and nothing
+     starts.
+   * **TikTok, Instagram, X** - Chopify has no official API integration, so
+     **Prepare export package** writes `campaign_exports/<clip>/<platform>.txt`
+     and `.json` (video path, title, caption, hashtags; YouTube's `#Shorts` is
+     left out) for manual posting. These are always shown as **manual**.
+3. **Record the URL** of a manual post (the host must match the platform).
+4. **Campaign submission**: open the campaign URL from the profile, copy
+   the published URL, then **Mark submission done**.
+5. **External review**: record what the campaign answered - review pending,
+   accepted, rejected, changes requested (with a note). Only the user sets
+   these; nothing is ever marked accepted automatically.
+
+Tracking (`production/tracking.json`) keeps, per clip: metadata, every
+publication (platform, mode `api`/`manual`, upload id, state, URL, time),
+submission, review and a history of events. **Publishing history** lists every
+clip of the campaign with render, compliance, publication, submission and
+review status. Source videos and clips are never deleted after publishing.
+
+Scheduling is **not** offered: Chopify's YouTube integration uploads
+immediately (as the chosen visibility); schedule on YouTube Studio if needed.
+
+### API
+
+| Method | Route | Body |
+|---|---|---|
+| POST | `/api/campaigns/<id>/publish/prepare` | `{project_id, clip, regenerate?}` |
+| POST | `/api/campaigns/<id>/publish/metadata` | `{key, metadata, platform?}` |
+| POST | `/api/campaigns/<id>/publish/youtube` | `{key, privacy?, confirm: true}` |
+| POST | `/api/campaigns/<id>/publish/cancel` / `retry` | `{key}` |
+| POST | `/api/campaigns/<id>/publish/export` | `{key, platform}` |
+| POST | `/api/campaigns/<id>/publish/record` | `{key, platform, url, published_at?}` |
+| POST | `/api/campaigns/<id>/publish/submission` | `{key, status: pending/submitted, note?}` |
+| POST | `/api/campaigns/<id>/publish/review` | `{key, status, note?}` |
+
+`key` is `<project_id>/<clip file name>`.
+
+## The complete workflow in Studio
+
+1. **Campaigns → New campaign**: name, URL, platforms, paste the brief,
+   upload the logo and reference files; **Save campaign**.
+2. **Requirements → Analyze Campaign Brief**; review, fix, resolve
+   conflicts; **Approve requirements**.
+3. **Production → Add a video** (path or URL) or **link an existing
+   project**. Campaign-aware discovery runs; review the ranked candidates
+   with their matched/unmet requirements and transcript evidence.
+4. **Edit & brand**: check the derived settings (aspect, resolution, logo,
+   text) and save; tick candidates → **Render selected for this campaign**.
+5. **Run compliance check** on a clip; fix what needs fixing (settings or
+   another candidate), render again, check the new clip.
+6. **Prepare publishing** → edit → **Publish to YouTube…** or prepare an
+   export package for another platform and record its URL.
+7. Submit the URL on the campaign's page, **Mark submission done**, and
+   later record the review result.
+
+## Known limitations
+
+* **YouTube** uploads need your own Google Cloud OAuth client and a
+  connected channel (docs/YOUTUBE.md). Automated tests simulate Google
+  (FakeGoogle); a real upload has to be tried with your account.
+* **TikTok, Instagram and X** are manual: export package + recorded URL.
+  There is no upload API integration and no scraping.
+* **Scheduling** is not supported.
+* **Campaign submission and review** are manual records: no campaign
+  platform API is used.
+* **Compliance** content checks use the transcript only; visual content
+  (what is on screen, whether the logo covers action) is a manual check.
+  OCR may fail to read stylised captions (reported as Unable to Verify).
+* **Intro/outro** support is text cards; intro/outro video files are not
+  inserted.
+* Campaign-aware discovery needs the AI judge (Groq or Ollama); without it
+  Chopify falls back to automatic scoring and says so.

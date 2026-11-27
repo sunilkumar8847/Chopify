@@ -218,6 +218,25 @@ recorded only (scene detection is still observation-only) -> de-duplication
 by overlap/text -> adaptive selection -> `segments.json` / `selection.json`
 (mode "story"). `story_cache.json` caches answers per part's own text.
 
+## Campaign workflow (Phases 10-15)
+
+Campaign data lives in `<config>/campaigns/<cmp_id>/`, project data stays in
+the project folders. Modules, each building on the previous one:
+
+| Module | Role |
+|---|---|
+| `campaigns.py` | profiles, logo and reference files (Phase 10) |
+| `campaign_requirements.py` | brief analysis, review, approval, versions (Phase 11) |
+| `campaign_context.py` | the requirements later phases may use (approved first) |
+| `story.py` (campaign mode) + `projects.set_campaign` | campaign-aware discovery (Phase 12) |
+| `campaign_render.py` + `render_clips.render(logo=, overlays=, size=)` | edit & brand (Phase 13) |
+| `campaign_compliance.py` | checks on the rendered file (Phase 14) |
+| `campaign_publish.py` (+ existing `youtube_upload.UploadQueue`) | publishing and tracking (Phase 15) |
+| `campaign_production.py` | the Production tab's view of one campaign |
+
+Projects without a campaign are unaffected: the campaign never enters their
+options, cache keys, prompts or render arguments. See docs/CAMPAIGNS.md.
+
 ## Output-language policy (Roman Hinglish)
 
 Whisper's original transcript (`transcript.json`) is kept unchanged for

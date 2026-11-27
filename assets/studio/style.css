@@ -2311,3 +2311,9 @@ button.danger {
   margin: 4px 0;
   font-size: 13px;
 }
+.prod-caption {
+  white-space: pre-wrap;
+  background: var(--bg);
+  padding: 8px;
+  border-radius: 6px;
+}

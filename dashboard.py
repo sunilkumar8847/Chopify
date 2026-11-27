@@ -23,6 +23,7 @@ import campaign_requirements
 import campaign_production
 import campaign_render
 import campaign_compliance
+import campaign_publish
 import envconfig
 import discovery as discovery_mod
 import features
@@ -1397,9 +1398,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) == 4 and parts[3] == "production":
                 try:
-                    return self.send_json(campaign_production.state(
+                    tracking = campaign_publish.sync(parts[2], self.app.uploads)
+                    data = campaign_production.state(
                         self.app.root, parts[2], busy=self.app.busy,
-                        uploads=self.app.uploads.entries()))
+                        uploads=self.app.uploads.entries(), tracking=tracking)
+                    youtube = self.app.youtube.status()
+                    data["youtube"] = {"connected": bool(youtube.get("connected")),
+                                       "client_configured": bool(youtube.get("client_configured")),
+                                       "channel": youtube.get("channel"),
+                                       "error": youtube.get("error")}
+                    data["publishing"] = {
+                        "platforms": campaign_publish.PLATFORMS,
+                        "api_platforms": list(campaign_publish.API_PLATFORMS),
+                        "privacy": list(publish_meta.PRIVACY),
+                        "scheduling": False,
+                        "campaign_url": campaigns.load(parts[2])["url"]}
+                    data["history"] = campaign_publish.history(self.app.root, parts[2])
+                    return self.send_json(data)
                 except campaigns.CampaignError as exc:
                     return self.send_json({"error": str(exc)}, 404)
             if parts[:2] == ["api", "campaigns"] and len(parts) >= 4 and parts[3] == "requirements":
@@ -1914,10 +1929,13 @@ class Handler(BaseHTTPRequestHandler):
                 project_id = str(body.get("project_id") or "")
                 clip = str(body.get("clip") or "")
                 path = projects.project_path(self.app.root, project_id)
+                record = campaign_publish.entries(parts[2]).get(f"{project_id}/{clip}")
                 publication = campaign_production.publication_for(
-                    self.app.uploads.entries(), (path / "clips" / clip).resolve())
+                    self.app.uploads.entries(), (path / "clips" / clip).resolve(), record)
                 return self.send_json(campaign_compliance.start(
                     self.app.root, parts[2], project_id, clip, publication=publication), 202)
+            if len(parts) == 5 and parts[3] == "publish":
+                return self.campaign_publish_post(parts[2], parts[4], body)
             if len(parts) == 4 and parts[3] in ("associate", "videos", "discover", "render"):
                 return self.campaign_production_post(parts[2], parts[3], body)
             if len(parts) == 6 and parts[3] == "assets" and parts[5] == "remove":
@@ -1930,6 +1948,45 @@ class Handler(BaseHTTPRequestHandler):
         except campaigns.CampaignError as exc:
             return self.send_json({"error": str(exc)}, 400)
         return self.send_json({"error": "Not found."}, 404)
+
+    def campaign_publish_post(self, campaign_id, action, body):
+        """Phase 15: campaign publishing (existing YouTube queue) and tracking."""
+        app, pub = self.app, campaign_publish
+        key = str(body.get("key") or "")
+        if action == "prepare":
+            result = pub.prepare(app.root, campaign_id, str(body.get("project_id") or ""),
+                                 str(body.get("clip") or ""),
+                                 regenerate=body.get("regenerate") is True)
+        elif action == "metadata":
+            result = pub.save_metadata(campaign_id, key, body.get("metadata"),
+                                       body.get("platform"))
+        elif action == "youtube":
+            try:
+                result = pub.publish_youtube(campaign_id, key, app.uploads, app.youtube.status(),
+                                             privacy=body.get("privacy"),
+                                             confirm=body.get("confirm") is True)
+            except youtube_upload.UploadError as exc:
+                raise pub.PublishError(str(exc)) from exc
+            app.kick_uploads()
+        elif action == "cancel":
+            result = pub.cancel(campaign_id, key, app.uploads)
+        elif action == "retry":
+            result = pub.retry(campaign_id, key, app.uploads)
+            app.kick_uploads()
+        elif action == "export":
+            result = pub.export_package(app.root, campaign_id, key, str(body.get("platform")))
+        elif action == "record":
+            result = pub.record_url(campaign_id, key, str(body.get("platform")),
+                                    body.get("url"), body.get("published_at"))
+        elif action == "submission":
+            result = pub.set_submission(campaign_id, key, body.get("status"), body.get("note"))
+        elif action == "review":
+            result = pub.set_review(campaign_id, key, body.get("status"), body.get("note"))
+        else:
+            return self.send_json({"error": "Not found."}, 404)
+        applog.info("campaign.publish", f"Campaign publishing: {action}", campaign=campaign_id,
+                    key=key or None)
+        return self.send_json(result)
 
     def campaign_production_post(self, campaign_id, action, body):
         """Phase 12: link videos to a campaign and run campaign-aware discovery."""

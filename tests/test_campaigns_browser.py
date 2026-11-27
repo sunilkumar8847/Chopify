@@ -121,3 +121,31 @@ def test_campaign_workspace_create_upload_restart_duplicate_remove(browser, tmp_
         assert not browser.exceptions, browser.exceptions
     finally:
         stop(httpd)
+
+
+def test_reopening_the_dialog_at_once_keeps_each_answer_separate(browser, tmp_path):
+    """Regression: the shared dialog's late "close" event made the next dialog
+    resolve as cancelled ("Nothing was removed.") before the user answered."""
+    httpd = start(tmp_path / "projects")
+    try:
+        browser.goto(httpd.base + "/", wait_for="typeof state !== 'undefined' && state.token")
+        result = browser.evaluate("""(async () => {
+          const results = [];
+          const first = askDialog({title: "First", input: {label: "x"}}).then(v => results.push(["first", v]));
+          document.querySelector('#app-dialog-cancel').click();      // close (event comes later)
+          const second = askDialog({title: "Second", input: {label: "y"}})
+            .then(v => results.push(["second", v]));                 // reopened in the same task
+          await new Promise(r => setTimeout(r, 300));                // the late close event fires
+          const pending = document.querySelector('#app-dialog').open && results.length === 1;
+          document.querySelector('#app-dialog-input').value = "typed";
+          document.querySelector('#app-dialog-ok').click();
+          await Promise.all([first, second]);
+          await new Promise(r => setTimeout(r, 100));
+          return JSON.stringify({pending, results});
+        })()""", await_promise=True)
+        data = json.loads(result)
+        assert data["pending"], "the second dialog must still wait for the user"
+        assert data["results"] == [["first", None], ["second", "typed"]]
+        assert not browser.exceptions, browser.exceptions
+    finally:
+        stop(httpd)

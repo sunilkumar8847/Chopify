@@ -57,26 +57,40 @@ function askDialog({ title, body = "", html = "", confirmText = "OK", danger = f
   const ok = $("#app-dialog-ok");
   ok.textContent = confirmText;
   ok.classList.toggle("danger", danger);
+  // Each call is one "turn" of the shared dialog. The browser delivers the
+  // "close" event asynchronously, so when a dialog is closed and the next one
+  // is opened at once, the old close event can arrive while the new dialog is
+  // open. Every turn therefore records its own answer when it is submitted and
+  // only reacts to events of its own turn: the old turn resolves with its own
+  // answer, the new one keeps waiting for the user.
+  const turn = String((Number(dialog.dataset.turn) || 0) + 1);
+  dialog.dataset.turn = turn;
   return new Promise((resolve) => {
+    let answer = null;
     const submit = (event) => {
-      if (event.submitter?.value !== "ok") return;
+      if (dialog.dataset.turn !== turn) return;
+      if (event.submitter?.value !== "ok") {
+        answer = null;
+        return;
+      }
       const value = input ? box.value.trim() : true;
       const problem = validate ? validate(value) : "";
       if (problem) {
         event.preventDefault();
         error.textContent = problem;
         error.hidden = false;
+        return;
       }
+      answer = value;
+    };
+    const onClose = () => {
+      if (dialog.dataset.turn === turn && dialog.open) return;   // an older turn's event
+      dialog.removeEventListener("close", onClose);
+      dialog.querySelector("form").removeEventListener("submit", submit);
+      resolve(answer);
     };
     dialog.querySelector("form").addEventListener("submit", submit);
-    dialog.addEventListener(
-      "close",
-      () => {
-        dialog.querySelector("form").removeEventListener("submit", submit);
-        resolve(dialog.returnValue === "ok" ? (input ? box.value.trim() : true) : null);
-      },
-      { once: true },
-    );
+    dialog.addEventListener("close", onClose);
     dialog.returnValue = "";
     dialog.showModal();
     (input ? box : ok).focus();

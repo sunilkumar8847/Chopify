@@ -803,11 +803,22 @@ def _run_project(path, action, preview, pick, resume, progress):
             if campaign is not None:
                 import story as story_mod
                 selection_key = digest([selection_key, "campaign", campaign["digest"],
-                                        story_mod.CAMPAIGN_PROMPT_VERSION])
+                                        story_mod.CAMPAIGN_PROMPT_VERSION,
+                                        story_mod.VERSION, story_mod.PROMPT_VERSION])
             candidates_path = path / "candidates.json"
             selection_path = path / "selection.json"
             segments_path = path / "segments.json"
-            if options["search"] or options["semantic"]:
+            # Story mode reads the topic as guidance for the judge (it never
+            # removes other strong moments); strict keyword search is the
+            # automatic mode's search, or the fallback without an AI judge.
+            story_wanted = options.get("clip_mode") == "story" or campaign is not None
+            topic_guides_story = bool(options["search"] and not options["semantic"]
+                                      and story_wanted)
+            if topic_guides_story:
+                import story
+                if story.available(options) is None:
+                    topic_guides_story = False
+            if options["semantic"] or (options["search"] and not topic_guides_story):
                 combined_key = digest([discovery_key, selection_key])
                 if (not resume or state["cache"].get("score") != combined_key
                         or not segments_path.exists()):
@@ -866,8 +877,18 @@ def _run_project(path, action, preview, pick, resume, progress):
                                  min_len=min_len, max_len=max_len,
                                  max_clips=options["max_clips"],
                                  min_score=options["min_score"], progress=story_progress,
-                                 campaign=campaign)
-                    state["cache"]["selection"] = selection_key
+                                 campaign=campaign, topic=options["search"] or None)
+                    # A selection with unjudged parts (rate limit, network) is
+                    # never final: the next Find clips judges the missing parts
+                    # (judged parts come from story_cache.json at no cost).
+                    status = ((read_json(selection_path).get("diagnostics") or {})
+                              .get("status"))
+                    if status in ("partial", "ai_failed"):
+                        state["cache"].pop("selection", None)
+                        print("Some parts were not judged; Find clips again later to "
+                              "finish them (judged parts are reused).", flush=True)
+                    else:
+                        state["cache"]["selection"] = selection_key
                     save_project(path, state)
                 elif (not resume or state["cache"].get("selection") != selection_key
                         or not segments_path.exists() or not selection_path.exists()):
@@ -905,10 +926,24 @@ def _run_project(path, action, preview, pick, resume, progress):
                 score = stats.get("min_score", options["min_score"] or 8.0)
                 if stats.get("mode") == "story":
                     found = stats.get("candidates") or 0
+                    diag = stats.get("diagnostics") or {}
+                    cause = {
+                        "ai_failed": "The AI judge did not answer for any part of the video.",
+                        "partial": f"The AI judge failed on {diag.get('parts_failed')} of "
+                                   f"{diag.get('parts')} parts.",
+                        "empty": "The AI judge read every part and found no moments.",
+                        "all_rejected": f"All {diag.get('raw_moments')} moments were "
+                                        "rejected (see Discovery details).",
+                    }.get(diag.get("status"), "")
+                    if cause:
+                        raise ValueError(f"Story mode has no clips to render. {cause} "
+                                         + " ".join(stats.get("warnings") or [])[:400])
                     raise ValueError(
                         f"Story mode found {found} complete stor{'y' if found == 1 else 'ies'}"
                         f" but none reached the quality floor ({stats.get('floor')}). "
-                        + (" ".join(stats.get("warnings") or [])[:400]
+                        + (" ".join(x for x in [cause,
+                                                " ".join(stats.get("warnings") or [])[:400]]
+                                    if x)
                            or "The video may have no stand-alone story moments."))
                 range_text = (f"Candidate scores {low:.1f}-{high:.1f}. "
                               if low is not None else "No candidates were found. ")

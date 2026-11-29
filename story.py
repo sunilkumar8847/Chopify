@@ -21,6 +21,23 @@ Chopify then:
   best story, up to the usual number of clips for the video's length -
   so one fixed threshold cannot reject every story of a decent video.
 
+High recall (prompt version 4): the judge is asked to list every moment a
+viewer could enjoy, with honest scores, instead of "none rather than weak
+ones"; Chopify's single threshold decides. Gaming commentary is mostly short
+exclamations, so each transcript line is marked when the audio is clearly
+louder than usual (``!``/``!!``, from the cached audio timeline) and long
+stretches without speech are shown, so action with little narration is not
+invisible. No visual analysis is used here; the selection records which
+signals were available.
+
+Complete clips: a clip shorter than ``TARGET_SECONDS``, or whose loudest
+moment is right at its start (the event already under way), gets up to
+``LEAD_IN_MAX`` seconds of lead-in; a clip whose action is still loud right
+after its end is extended up to ``ACTION_TAIL_MAX`` seconds. Stories the
+judge itself rates as incomplete (completeness or payoff too low) are
+rejected. Every rejection is recorded with its reason in selection.json, and
+valid stories below the threshold are kept there for review.
+
 Judgements are cached in ``story_cache.json`` (per chunk, model and prompt
 version), so selecting again costs no AI calls. When no AI judge is
 available the caller falls back to the automatic scoring mode.
@@ -35,8 +52,19 @@ import applog
 import boundaries
 import highlights
 
-VERSION = 1
-PROMPT_VERSION = 3
+VERSION = 2
+PROMPT_VERSION = 5
+TARGET_SECONDS = 20.0          # shorter stories get lead-in context first
+LEAD_IN_MAX = 8.0
+ACTION_TAIL_MAX = 6.0
+LOUD_DB = 6.0                  # audio this far above the local baseline = action
+SILENCE_NOTE = 6.0             # show gaps without speech at least this long
+MIN_COMPLETENESS = 4           # judge's coherence score below this: incomplete
+MIN_PAYOFF = 3
+STRONG_SCORE = 7.5
+REVIEW_KEEP = 40
+EVALUATIVE = re.compile(r"\b(transcript|commentary|no (clear|suitable|distinct)|"
+                        r"self.contained|repetitive|fragmented)\b", re.I)
 CHUNK_SECONDS = 300.0
 OVERLAP_SECONDS = 60.0
 MAX_SENTENCE_SECONDS = 20.0
@@ -53,18 +81,32 @@ SYSTEM = """You are the story editor for a YouTube Shorts channel that clips gam
 entertainment videos. Viewers swipe away in two seconds unless a clip hooks them, and
 they only share clips that tell a complete little story.
 
-From the numbered transcript sentences, pick the moments that work as a stand-alone
-Short: a challenge, an unexpected event, a funny situation, a conflict, a reaction or a
-satisfying payoff. For each story give the FIRST and LAST sentence numbers so that:
-- the first sentence hooks a stranger and still gives enough context to follow;
-- the middle builds the situation (no unrelated chatter, walking or repeated gameplay);
-- the last sentence is the payoff or the reaction to it - never cut before the end;
-- it lasts about 20 to 110 seconds (use the times shown).
-Give each *_score from 0 to 10 (quality, not a sentence number; most material is 3-6,
-8+ is rare). Return 0 to 4 stories
-for this part of the video; return none rather than weak ones. Use only sentence
-numbers that are shown. Also summarise what happens in this part in one or two
-sentences (for context in later parts)."""
+Read the whole part and list EVERY moment that could work as a stand-alone Short:
+unexpected gameplay events, funny conversations, surprising reactions, exciting action,
+challenges and achievements, failures and things going wrong, strong interactions,
+dramatic moments, twists, and small complete stories. Gaming commentary is mostly short
+exclamations ("oh my gosh", "wait", "what?"): that is normal. Judge the EVENT the
+reactions describe (a chase, a crash, a heist, an animal attack, a fail, a discovery),
+not how polished the speech is. Lines marked ! or !! were clearly louder than usual
+(shouting, crashes, gunfire); "(no speech ...)" lines are gameplay without narration.
+
+For each moment give the FIRST and LAST sentence numbers so that:
+- the first sentence is where the situation begins (the setup a stranger needs), not
+  the middle of the event or of a conversation;
+- the middle develops the event (no unrelated chatter, walking or repeated gameplay);
+- the last sentence is the payoff or the reaction to it - never stop before the event
+  has finished;
+- it lasts about 25 to 90 seconds (use the times shown); a complete 45-second story is
+  better than a 15-second fragment.
+Give each *_score from 0 to 10 honestly (quality, not a sentence number): most material
+is 3-6, 8+ is rare. middle_score = how strong and interesting the event is;
+coherence_score = how complete it is (clear start, development and natural end).
+List up to 6 moments for this part, best first, including moderate ones (5+): Chopify
+compares all parts of the video and keeps the best. Return none only when the part
+really has nothing (menus, loading, silence, sponsor reads). Use only sentence numbers
+that are shown. Also summarise what HAPPENS IN THE VIDEO in this part in one or two
+sentences - the events, places and people, not your opinion of the transcript (it is
+the context for later parts)."""
 
 # Deliberately not "strict": Groq's strict mode refuses the whole answer
 # (HTTP 400 "Failed to validate JSON") when one field misses the schema, so
@@ -96,13 +138,16 @@ SCHEMA = {
 # Campaign-aware discovery (Phase 12): the same story pass, told about the
 # campaign's requirements. Only used when a project is linked to a campaign;
 # normal projects keep the prompts, schema and cache keys above unchanged.
-CAMPAIGN_PROMPT_VERSION = 1
+CAMPAIGN_PROMPT_VERSION = 2
 CAMPAIGN_WEIGHTS = {"story": 0.5, "relevance": 0.35, "coverage": 0.15}
 CAMPAIGN_SYSTEM = SYSTEM + """
 
-This video is clipped for a specific CAMPAIGN (described in the message). Prefer
-stories that fit the campaign: its subjects, requested moments, reactions, hook and
-length rules. For each story also give:
+This video is clipped for a specific CAMPAIGN (described in the message). Campaign fit
+is rated SEPARATELY from story quality: still list every good moment, and give a low
+campaign_score to one that does not fit. Only set excluded when the clip shows
+something the campaign forbids. Requirements about posting, captions, tags or
+engagement are checked later and are never a reason to leave a moment out. For each
+story also give:
 - campaign_score 0-10: how well it fits the campaign (0 = unrelated);
 - matched: ids (C1, C2, ...) of campaign requirements this clip satisfies;
 - unmet: ids of requirements that apply to clips but this clip does not satisfy;
@@ -182,14 +227,61 @@ def _clock(t):
     return f"{t // 3600}:{t % 3600 // 60:02}:{t % 60:02}" if t >= 3600 else f"{t // 60}:{t % 60:02}"
 
 
-def chunk_prompt(sents, first, last, title, so_far, campaign=None):
-    lines = [f"[{i}] ({_clock(sents[i]['start'])}) {sents[i]['text']}"
-             for i in range(first, last + 1)]
+def _rises(timeline, spans):
+    """Loudest second minus the local baseline (dB) for each (start, end)."""
+    import numpy as np
+    rms = np.asarray(timeline.rms, dtype=float)
+    base = np.maximum(float(np.median(rms)), np.asarray(timeline._baseline(), dtype=float))
+    out = []
+    for a, b in spans:
+        lo = max(0, min(len(rms) - 1, int(a)))
+        hi = max(lo + 1, min(len(rms), int(np.ceil(b))))
+        out.append(float(np.max(rms[lo:hi] - base[lo:hi])))
+    return out
+
+
+def has_audio(timeline):
+    return timeline is not None and len(getattr(timeline, "rms", [])) > 0
+
+
+def audio_marks(sents, timeline):
+    """({index: "!" or "!!"}, {index: note}) for the prompt.
+
+    Marks are sentences where the audio is clearly louder than usual for this
+    video (relative thresholds, from the cached per-second audio timeline);
+    notes describe long stretches without speech before a sentence. Without
+    an audio timeline only the speech gaps are noted."""
+    gaps = {i: sents[i]["start"] - sents[i - 1]["end"] for i in range(1, len(sents))
+            if sents[i]["start"] - sents[i - 1]["end"] >= SILENCE_NOTE}
+    if not has_audio(timeline) or not sents:
+        return {}, {i: f"(no speech for {g:.0f} s)" for i, g in gaps.items()}
+    import numpy as np
+    rises = _rises(timeline, [(s["start"], s["end"]) for s in sents])
+    one = max(LOUD_DB, float(np.percentile(rises, 92)))
+    two = max(LOUD_DB + 4.0, float(np.percentile(rises, 98.5)))
+    marks = {i: ("!!" if r >= two else "!") for i, r in enumerate(rises) if r >= one}
+    loud = _rises(timeline, [(sents[i - 1]["end"], sents[i]["start"]) for i in gaps])
+    notes = {i: f"(no speech for {g:.0f} s{'; loud action audio' if r >= one else ''})"
+             for (i, g), r in zip(gaps.items(), loud)}
+    return marks, notes
+
+
+def chunk_prompt(sents, first, last, title, so_far, campaign=None, marks=None, topic=None):
+    flags, notes = marks or ({}, {})
+    lines = []
+    for i in range(first, last + 1):
+        if i in notes and i > first:
+            lines.append(notes[i])
+        flag = f" {flags[i]}" if i in flags else ""
+        lines.append(f"[{i}] ({_clock(sents[i]['start'])}){flag} {sents[i]['text']}")
     context = " ".join(so_far[-6:]) or "This is the start of the video."
     block = ""
     if campaign is not None:
         import campaign_context
         block = campaign_context.prompt_block(campaign) + "\n\n"
+    if topic:
+        block += (f"The user is especially interested in: {str(topic)[:200]}. Prefer such "
+                  "moments, but still list other strong moments.\n\n")
     return (block + f"Video title: {title or 'unknown'}\n"
             f"What happened before this part: {context}\n\n"
             f"Transcript sentences {first}-{last}:\n" + "\n".join(lines))
@@ -213,24 +305,29 @@ def _save_cache(path, cache):
 
 
 def judge_chunks(path, provider, sents, title, progress=None, sleep=time.sleep,
-                 campaign=None):
-    """Run the AI pass over every chunk. Returns (proposals, warnings)."""
+                 campaign=None, marks=None, topic=None, report=None):
+    """Run the AI pass over every chunk. Returns (proposals, warnings).
+
+    ``report`` (a list), when given, receives one entry per part: its time
+    range, whether it came from the cache, and its status - "stories",
+    "empty" (the AI found nothing), "failed" (no answer) or "malformed"."""
     import llm as llm_mod
     path = Path(path)
     cache = _load_cache(path)
     so_far, proposals, warnings = [], [], []
     parts = chunks(sents)
     for n, (first, last) in enumerate(parts, 1):
-        prompt = chunk_prompt(sents, first, last, title, so_far, campaign)
+        prompt = chunk_prompt(sents, first, last, title, so_far, campaign, marks, topic)
         # Keyed on this part's own text (not the running summary): one failed
         # call must not invalidate every later part's cached answer.
-        own = chunk_prompt(sents, first, last, title, [])
+        own = chunk_prompt(sents, first, last, title, [], None, marks, topic)
         parts_key = [provider.label, PROMPT_VERSION, own]
         if campaign is not None:          # campaign answers never mix with normal ones
             parts_key += ["campaign", CAMPAIGN_PROMPT_VERSION, campaign["digest"]]
         key = hashlib.sha256(json.dumps(parts_key).encode("utf-8")).hexdigest()[:24]
         system, schema = (CAMPAIGN_SYSTEM, CAMPAIGN_SCHEMA) if campaign else (SYSTEM, SCHEMA)
         result = cache.get(key)
+        cached = result is not None
         if result is None:
             for attempt in range(2):
                 try:
@@ -251,12 +348,34 @@ def judge_chunks(path, provider, sents, title, progress=None, sleep=time.sleep,
                 _save_cache(path, cache)
         if progress:
             progress(n, len(parts))
+        entry = {"part": n, "start": round(sents[first]["start"], 2),
+                 "end": round(sents[last]["end"], 2), "sentences": [first, last],
+                 "cached": cached, "stories": 0}
+        if report is not None:
+            report.append(entry)
         if not isinstance(result, dict):
+            entry["status"] = "failed" if result is None else "malformed"
+            if result is not None:
+                warnings.append(f"Part {n} ({_clock(sents[first]['start'])}): the AI "
+                                "answer was not usable.")
             continue
-        so_far.append(f"[{_clock(sents[first]['start'])}] {str(result.get('summary', ''))[:300]}")
-        for story in result.get("stories") or []:
+        stories = result.get("stories")
+        if stories is not None and not isinstance(stories, list):
+            warnings.append(f"Part {n} ({_clock(sents[first]['start'])}): the AI's stories "
+                            "were not a list.")
+            stories = []
+        for story in stories or []:
             if isinstance(story, dict):
-                proposals.append({**story, "chunk": [first, last]})
+                proposals.append({**story, "chunk": [first, last], "part": n})
+                entry["stories"] += 1
+        entry["status"] = "stories" if entry["stories"] else "empty"
+        entry["summary"] = str(result.get("summary") or "")[:300]
+        # Only parts that produced stories feed the "story so far": a summary
+        # of an empty part is usually a verdict ("repetitive commentary, no
+        # clear event") that made the judge reject every later part too
+        # (seen on a real 69-minute GTA video: same part, 0 vs 5 moments).
+        if entry["stories"] and not EVALUATIVE.search(entry["summary"]):
+            so_far.append(f"[{_clock(sents[first]['start'])}] {entry['summary']}")
     return proposals, warnings
 
 
@@ -292,43 +411,108 @@ def non_gameplay(scene_list, start, end):
 
 
 def build(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
-          duration=None, campaign=None):
+          duration=None, campaign=None, timeline=None):
     """One validated candidate segment from an AI proposal, or None."""
+    return build_checked(proposal, sents, words, scene_list, min_len, max_len, duration,
+                         campaign, timeline)[0]
+
+
+def _loud(timeline, a, b):
+    """Loudest second in [a, b) above the local baseline (dB), or None."""
+    if not has_audio(timeline) or b <= a:
+        return None
+    return _rises(timeline, [(a, b)])[0]
+
+
+def build_checked(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
+                  duration=None, campaign=None, timeline=None):
+    """(candidate, None) or (None, reason it was rejected).
+
+    Boundaries are whole transcript sentences. Starting from the judge's
+    range: lead-in context is added when the story is short or its loudest
+    moment is right at the start; the end is extended while the action is
+    still loud; a story longer than the limit loses sentences from the front
+    so the payoff is never cut."""
     try:
         first, last = int(proposal.get("first", -1)), int(proposal.get("last", -1))
     except (TypeError, ValueError):
-        return None
+        return None, "no valid sentence numbers"
     lo, hi = proposal.get("chunk") or (0, len(sents) - 1)
     if not (lo <= first <= last <= hi) or last >= len(sents):
-        return None
-    limit = min(float(max_len or SHORTS_MAX), SHORTS_MAX)
-    start, end = sents[first]["start"], sents[last]["end"]
-    # Too long (padding included): keep the payoff, move the start forward
-    # to the next sentence start.
-    while (end + 0.35) - max(0.0, start - 0.15) > limit and first < last:
-        first += 1
-        start = sents[first]["start"]
-    # Too short: add the following sentences (the reaction) when they exist.
-    while end - start < min_len and last + 1 < len(sents) and \
-            sents[last + 1]["end"] - start <= limit:
-        last += 1
-        end = sents[last]["end"]
-    start = max(0.0, start - 0.15)
-    end = end + 0.35
-    if duration:
-        end = min(end, float(duration))
-    if not min_len <= end - start <= limit + 0.5:
-        return None
-    end = min(end, start + limit)
+        return None, (f"sentence numbers {first}-{last} are outside the part the AI was "
+                      f"shown ({lo}-{hi})")
     parts = {}
     for k in WEIGHTS:
         try:
             value = float(proposal.get(f"{k}_score", proposal.get(k)))
         except (TypeError, ValueError):
-            return None
+            return None, f"no valid {k} score"
         if not 0 <= value <= 10:
-            return None              # not a 0-10 score (e.g. a sentence number): discard
+            return None, f"{k} score {value:g} is not 0-10"     # e.g. a sentence number
         parts[k] = int(round(value))
+    if parts["coherence"] < MIN_COMPLETENESS or parts["payoff"] < MIN_PAYOFF:
+        return None, (f"incomplete story: the AI rated completeness {parts['coherence']}/10 "
+                      f"and payoff {parts['payoff']}/10")
+    limit = min(float(max_len or SHORTS_MAX), SHORTS_MAX)
+    notes = ["whole sentences"]
+    original = [round(sents[first]["start"], 2), round(sents[last]["end"], 2)]
+
+    def length(a, b):
+        return (sents[b]["end"] + 0.35) - max(0.0, sents[a]["start"] - 0.15)
+
+    def lead_in(seconds):
+        nonlocal first
+        added = 0
+        while first > 0 and sents[first]["start"] - sents[first - 1]["start"] + added \
+                <= seconds and length(first - 1, last) <= limit:
+            added += sents[first]["start"] - sents[first - 1]["start"]
+            first -= 1
+        return added
+    # The event is already under way at the first sentence: add its build-up.
+    peak_at_start = None
+    if has_audio(timeline):
+        head = _loud(timeline, sents[first]["start"], sents[first]["start"] + 2.0)
+        body = _loud(timeline, sents[first]["start"], sents[last]["end"])
+        peak_at_start = head is not None and body is not None and head >= LOUD_DB \
+            and head >= body - 0.5
+    if peak_at_start or length(first, last) < TARGET_SECONDS:
+        added = lead_in(LEAD_IN_MAX)
+        if added:
+            notes.append(f"{added:.0f} s of lead-in added for context")
+    # Action still loud right after the last sentence: keep the outcome.
+    if has_audio(timeline):
+        tail = 0.0
+        while last + 1 < len(sents) and tail < ACTION_TAIL_MAX and \
+                length(first, last + 1) <= limit:
+            after = _loud(timeline, sents[last]["end"], sents[last]["end"] + 2.0)
+            if after is None or after < LOUD_DB:
+                break
+            tail += sents[last + 1]["end"] - sents[last]["end"]
+            last += 1
+        if tail:
+            notes.append(f"{tail:.0f} s added: the action was still going")
+    # Too long (padding included): keep the payoff, move the start forward.
+    trimmed = 0
+    while length(first, last) > limit and first < last:
+        first += 1
+        trimmed += 1
+    if trimmed:
+        notes.append(f"start moved {trimmed} sentence(s) later to fit {limit:g} s")
+    # Too short: add the following sentences (the reaction), then lead-in.
+    while length(first, last) < min_len and last + 1 < len(sents) and \
+            length(first, last + 1) <= limit:
+        last += 1
+    if length(first, last) < min_len:           # end of the video: context instead
+        lead_in(min_len)
+    start = max(0.0, sents[first]["start"] - 0.15)
+    end = sents[last]["end"] + 0.35
+    if duration:
+        end = min(end, float(duration))
+    if end - start < min_len:
+        return None, f"too short: {end - start:.1f} s (minimum {min_len:g} s)"
+    if end - start > limit + 0.5:
+        return None, f"too long: {end - start:.1f} s (limit {limit:g} s)"
+    end = min(end, start + limit)
     kind = str(proposal.get("type") or "").strip().lower()
     proposal = {**proposal, "type": kind if kind in TYPES else "story"}
     base = _score(parts)
@@ -338,25 +522,40 @@ def build(proposal, sents, words, scene_list, min_len=15.0, max_len=SHORTS_MAX,
     # observation mode (unvalidated on real gameplay), so it never lowers a score.
     penalty = round(min(3.0, max(0.0, air - 0.15) * 6), 2)
     overall = round(max(0.0, base - penalty), 2)
+    # Completeness: the judge's own completeness, context and payoff ratings;
+    # a start moved later for the length limit may have lost context.
+    completeness = round(max(0.0, 0.5 * parts["coherence"] + 0.25 * parts["context"]
+                             + 0.25 * parts["payoff"] - (1.0 if trimmed else 0.0)), 1)
     text = " ".join(s["text"] for s in sents[first:last + 1])
     title = re.sub(r"\s+", " ", str(proposal.get("title") or "")).strip()[:90]
+    loudness = _loud(timeline, start, end)
     candidate = {
         "start": round(start, 2), "end": round(end, 2), "duration": round(end - start, 2),
         "hook": title or " ".join(text.split()[:8]),
-        "overall": overall, "raw_score": base,
+        "overall": overall, "raw_score": base, "quality": overall,
         "reason": str(proposal.get("why") or "")[:400],
         "score_parts": {**{k: int(parts[k] or 0) for k in WEIGHTS},
+                        "completeness": completeness,
                         "dead_air": air, "non_gameplay": breaks, "penalty": penalty},
+        "breakdown": {"overall": overall, "completeness": completeness,
+                      "hook": parts["hook"], "context": parts["context"],
+                      "event": parts["middle"], "payoff": parts["payoff"],
+                      "engagement": parts["engagement"],
+                      "dead_air_penalty": penalty},
         "judge": {"verdict": "keep", "llm_score": base, "summary": str(proposal.get("why") or "")[:400],
                   "scores": {k: int(parts[k] or 0) for k in WEIGHTS}, "mode": "story"},
         "story": {"type": proposal.get("type"), "title": title,
                   "hook_line": str(proposal.get("hook_line") or "")[:200],
                   "sentences": [first, last], "text": text[:2000]},
-        "boundaries": {"mode": "story", "notes": ["whole sentences, payoff kept"]},
+        "boundaries": {"mode": "story", "notes": notes + ["payoff kept"],
+                       "original": original,
+                       "audio": None if loudness is None else round(loudness, 1)},
     }
     if campaign is not None:
         candidate = campaign_fit(candidate, proposal, sents, first, last, campaign)
-    return candidate
+        candidate["breakdown"]["campaign_relevance"] = candidate["campaign"]["relevance"]
+        candidate["breakdown"]["ranking"] = candidate["overall"]
+    return candidate, None
 
 
 def campaign_fit(candidate, proposal, sents, first, last, campaign):
@@ -431,8 +630,12 @@ def _jaccard(a, b):
     return len(x & y) / max(1, len(x | y))
 
 
-def dedupe(candidates, overlap=0.5, text=0.6):
-    """Best first; drop any candidate that overlaps or repeats a kept one."""
+def dedupe(candidates, overlap=0.3, text=0.6):
+    """Best first; drop any candidate that overlaps or repeats a kept one.
+
+    30 % of the shorter clip counts as a duplicate: lead-in context makes
+    neighbouring stories grow into each other (real GTA run: 4:31-4:51 and
+    4:44-5:00 overlapped by 47 % and were both kept at the old 50 %)."""
     kept, dropped = [], []
     for c in sorted(candidates, key=lambda c: -c["overall"]):
         twin = next((k for k in kept if _overlap(c, k) >= overlap
@@ -457,12 +660,43 @@ def choose(candidates, duration, max_clips=None, min_score=None):
 
 # -------------------------------------------------------------- entry point
 
+def _load_timeline(path):
+    """This project's cached audio timeline (audio_features.npz), or None."""
+    try:
+        import evidence
+        return evidence.load_timeline(Path(path) / evidence.AUDIO_CACHE)
+    except Exception:          # numpy missing or unreadable cache: transcript only
+        return None
+
+
+def coverage(sents, parts, duration):
+    """How much of the source the judged parts cover."""
+    seen = set()
+    for a, b in parts:
+        seen.update(range(a, b + 1))
+    speech = sum(s["end"] - s["start"] for s in sents)
+    span = (sents[-1]["end"] - sents[0]["start"]) if sents else 0.0
+    return {"sentences_in_parts": len(seen), "sentences": len(sents),
+            "transcript_start": round(sents[0]["start"], 2) if sents else None,
+            "transcript_end": round(sents[-1]["end"], 2) if sents else None,
+            "span_share": round(min(1.0, span / max(1e-6, duration)), 3),
+            "speech_share": round(min(1.0, speech / max(1e-6, duration)), 3)}
+
+
+def _brief(c, **extra):
+    return {"start": c["start"], "end": c["end"], "duration": c["duration"],
+            "hook": c["hook"], "overall": c["overall"], "quality": c.get("quality"),
+            "breakdown": c.get("breakdown"), "reason": c.get("reason"), **extra}
+
+
 def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=None,
-           min_score=None, progress=None, campaign=None):
+           min_score=None, progress=None, campaign=None, topic=None):
     """Write segments.json / selection.json for clip mode "story".
 
     Returns the selection stats. Raises ValueError when there is no
-    transcript to read.
+    transcript to read. selection.json also holds the discovery funnel
+    (``diagnostics``), every rejected proposal with its reason
+    (``rejected``) and valid stories that were not selected (``review``).
     """
     path = Path(path)
     data = json.loads((path / "transcript.json").read_text(encoding="utf-8"))
@@ -474,25 +708,105 @@ def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=N
         scene_list = json.loads((path / "scenes.json").read_text(encoding="utf-8"))["scenes"]
     except (OSError, ValueError, KeyError):
         scene_list = []
+    timeline = _load_timeline(path)
+    marks = audio_marks(sents, timeline)
     started = time.time()
+    report = []
     proposals, warnings = judge_chunks(path, provider, sents, title, progress,
-                                       campaign=campaign)
+                                       campaign=campaign, marks=marks, topic=topic,
+                                       report=report)
     duration = float(data.get("duration") or words[-1]["end"])
-    built = [c for c in (build(p, sents, words, scene_list, min_len, max_len, duration,
-                               campaign) for p in proposals) if c]
+    built, rejected = [], []
+    for p in proposals:
+        c, why = build_checked(p, sents, words, scene_list, min_len, max_len, duration,
+                               campaign, timeline)
+        if c:
+            built.append(c)
+            continue
+        lo = p.get("first") if isinstance(p.get("first"), int) else None
+        hi = p.get("last") if isinstance(p.get("last"), int) else None
+        inside = lo is not None and hi is not None and 0 <= lo <= hi < len(sents)
+        rejected.append({"stage": "build", "reason": why, "part": p.get("part"),
+                         "hook": str(p.get("title") or "")[:90],
+                         "start": round(sents[lo]["start"], 2) if inside else None,
+                         "end": round(sents[hi]["end"], 2) if inside else None})
     excluded = [c for c in built if (c.get("campaign") or {}).get("excluded")]
     built = [c for c in built if c not in excluded]
+    for c in excluded:
+        rejected.append(_brief(c, stage="campaign", reason="shows something the campaign "
+                               "excludes: " + c["campaign"]["explanation"][:200]))
+    valid = len(built) + len(excluded)
     ranked, duplicates = dedupe(built)
+    for d in duplicates:
+        rejected.append({"stage": "duplicate", "start": d["start"], "end": d["end"],
+                         "reason": f"overlaps or repeats the stronger story at "
+                                   f"{_clock(d['duplicate_of'])}"})
     chosen, threshold = choose(ranked, duration, max_clips, min_score)
+    cap = highlights.quality_cap(duration, max_clips)
+    review = []
+    for c in ranked:
+        if c in chosen:
+            continue
+        why = (f"score {c['overall']:.1f} is below the threshold {threshold:.2f}"
+               if threshold is not None and c["overall"] < threshold else
+               f"above the threshold but beyond the {cap} clips kept for a video this long")
+        review.append(_brief(c, why=why, candidate=c))
     chosen.sort(key=lambda c: c["start"])
     for rank, c in enumerate(sorted(chosen, key=lambda c: -c["overall"]), 1):
         c["rank"] = rank
+    statuses = [r.get("status") for r in report]
+    judged = sum(s in ("stories", "empty") for s in statuses)
+    if not report or not judged:
+        status = "ai_failed"
+    elif judged < len(report):
+        status = "partial"
+    elif not proposals:
+        status = "empty"
+    elif not ranked:
+        status = "all_rejected"
+    elif not chosen:
+        status = "below_threshold"
+    else:
+        status = "ok"
+    # Tiers use story quality; for campaigns the ranking also blends in
+    # campaign fit, which must not make a weak story look "strong".
+    strong = [c for c in chosen if c.get("quality", c["overall"]) >= STRONG_SCORE]
+    diagnostics = {
+        "status": status,
+        "source_duration": round(duration, 2),
+        "coverage": coverage(sents, chunks(sents), duration),
+        "parts": len(report), "parts_judged": judged,
+        "parts_with_stories": statuses.count("stories"),
+        "parts_empty": statuses.count("empty"),
+        "parts_failed": statuses.count("failed") + statuses.count("malformed"),
+        "parts_from_cache": sum(1 for r in report if r.get("cached")),
+        "raw_moments": len(proposals), "evaluated": len(proposals),
+        "scored": valid, "distinct": len(ranked),
+        "strong": len(strong), "good": len(chosen) - len(strong),
+        "needs_review": len(review), "rejected": len(rejected),
+        "rejection_reasons": _reason_counts(rejected),
+        "threshold": threshold, "strong_score": STRONG_SCORE, "min_score": min_score,
+        "threshold_rule": (f"max(floor {STORY_FLOOR:g}, min(your minimum "
+                           f"{min_score if min_score is not None else STORY_FLOOR:g}, best "
+                           f"story - {RELATIVE_MARGIN:g}))"),
+        "clip_cap": cap,
+        "signals": {"transcript": True, "audio": has_audio(timeline),
+                    "audio_marked_lines": len(marks[0]), "visual": False,
+                    "scene_labels": "observation only (never changes a score)"
+                    if scene_list else None},
+        "topic": topic or None,
+        "part_report": report,
+    }
     stats = {
         "mode": "story", "version": VERSION, "judge": provider.label,
         "source_duration": round(duration, 2), "sentences": len(sents),
         "parts": len(chunks(sents)), "proposals": len(proposals), "valid": len(built),
         "candidates": len(ranked), "duplicates_removed": len(duplicates),
         "passing": len(chosen), "threshold": threshold, "floor": STORY_FLOOR,
+        "min_score": threshold if threshold is not None else min_score,
+        "diagnostics": diagnostics,
+        "rejected": rejected[:200],
+        "review": review[:REVIEW_KEEP],
         "score_min": min((c["overall"] for c in ranked), default=None),
         "score_max": max((c["overall"] for c in ranked), default=None),
         "passing_score_min": min((c["overall"] for c in chosen), default=None),
@@ -519,7 +833,31 @@ def select(path, provider, title="", min_len=15, max_len=SHORTS_MAX, max_clips=N
                 proposals=len(proposals), threshold=threshold, warnings=len(warnings) or None)
     print(f"Story mode: {len(proposals)} stories proposed, {len(ranked)} distinct, "
           f"{len(chosen)} selected (threshold {threshold}).", flush=True)
+    d = diagnostics
+    print(f"Discovery: {d['parts_judged']}/{d['parts']} parts judged "
+          f"({d['parts_from_cache']} from cache, {d['parts_empty']} with no moments, "
+          f"{d['parts_failed']} failed); {d['raw_moments']} moments, {d['scored']} scored, "
+          f"{d['strong']} strong, {d['good']} good, {d['needs_review']} for review, "
+          f"{d['rejected']} rejected; status {d['status']}.", flush=True)
+    for reason, count in d["rejection_reasons"].items():
+        print(f"  rejected {count}x: {reason}", flush=True)
     return stats
+
+
+def _reason_counts(rejected):
+    """{general reason: count} - numbers stripped so similar reasons group."""
+    counts = {}
+    for r in rejected:
+        reason = r.get("reason") or "unknown"
+        if r.get("stage") == "duplicate":
+            key = "duplicate of a stronger story"
+        elif r.get("stage") == "campaign":
+            key = "excluded by the campaign"
+        else:
+            key = re.sub(r"\(.*?\)|\d+(\.\d+)?(/10)?( s)?", "#", reason)
+            key = re.sub(r"(#\W*)+", "# ", key).strip(" #")
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
 
 
 def available(options):

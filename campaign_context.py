@@ -85,8 +85,10 @@ def by_category(ctx, category, platform=None):
 def duration_limits(ctx, platform=None):
     """(min seconds or None, max seconds or None) from numeric requirements."""
     def numbers(category):
+        # A percentage or engagement target filed as a duration is never seconds.
         return [float(r["value"]) for r in by_category(ctx, category, platform)
-                if isinstance(r["value"], (int, float)) and r["type"] != "info"]
+                if isinstance(r["value"], (int, float)) and not isinstance(r["value"], bool)
+                and r["type"] != "info" and not cr.not_a_duration(r)]
     lows, highs = numbers("discovery.min_duration"), numbers("discovery.max_duration")
     return (max(lows) if lows else None), (min(highs) if highs else None)
 

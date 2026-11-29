@@ -526,6 +526,22 @@ def _seconds(text):
     return int(value) if value == int(value) else value
 
 
+_NOT_TIME = re.compile(r"%|\bpercent\b|\bengagement\b|\bviews?\b|\blikes?\b|"
+                       r"\bfollowers?\b|\bcomments?\b|\bshares?\b", re.I)
+_TIME_UNIT = re.compile(r"\d\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hours?)\b|\d+:\d{2}",
+                        re.I)
+
+
+def not_a_duration(item):
+    """True for a min/max duration requirement whose wording is about
+    something other than time - e.g. "MINIMUM 0.75% Engagement" filed as a
+    minimum duration. Such a value is never used as seconds."""
+    if item.get("category") not in ("discovery.min_duration", "discovery.max_duration"):
+        return False
+    text = f"{item.get('instruction') or ''} {item.get('quote') or ''}"
+    return bool(_NOT_TIME.search(text)) and not _TIME_UNIT.search(text)
+
+
 def normalize(category, value):
     """(normalized value, problem or None)."""
     if isinstance(value, (list, int, float)) and not isinstance(value, bool):
@@ -712,6 +728,10 @@ def clean_item(raw, source, origin="ai"):
             "quote": quote[:2000], "quote_found": False, "applies_to": applies,
             "source": {"id": source["id"], "name": source["name"]},
             "origin": origin, "edited": False, "notes": notes}
+    if not_a_duration(item):
+        notes.append("This reads like a percentage or engagement target, not a clip length "
+                     "in seconds; it is not used as a duration. Change its category.")
+        fields["status"] = item["status"] = "requires_clarification"
     if missing:
         item["missing"] = missing
     _check_quote(item, source["text"])

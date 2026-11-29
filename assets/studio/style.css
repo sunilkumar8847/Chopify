@@ -508,6 +508,56 @@ input[type="checkbox"] {
   line-height: 1.6;
   white-space: pre-line;
 }
+.candidate-breakdown {
+  font: 10px Consolas, monospace;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.discovery-details {
+  margin: 8px 0 0;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--muted);
+}
+.discovery-details summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.discovery-details h4 {
+  margin: 12px 0 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.discovery-details ul {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+.discovery-details .funnel {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 4px 12px;
+  font: 11px Consolas, monospace;
+}
+.discovery-details .review-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+.discovery-details .review-item button {
+  font-size: 10px;
+  padding: 4px 8px;
+  flex: none;
+}
+.discovery-status-bad {
+  color: var(--danger, #d9534f);
+}
 .candidate-pager {
   display: flex;
   align-items: center;

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fix: story mode found almost no clips, and the candidate list crashed
+- Studio: story-mode candidates have boundary notes without `original`, so
+  the candidate list threw an error and left a stale "No scored candidates
+  yet / No clips at 0.0+" summary while the API held real candidates.
+- Discovery (prompt version 4): the judge was told "return none rather than
+  weak ones" and, for campaigns, to prefer campaign fit, so on a 69-minute
+  GTA video it proposed 1 story in 18 parts. It now lists up to 6 moments
+  per part with honest scores and Chopify's single threshold decides;
+  campaign fit is rated separately and is never a reason to drop a moment.
+- Running context (prompt version 5): only parts that produced stories feed
+  the "story so far", and summaries must describe events. Verdicts from
+  empty parts ("repetitive commentary, no clear event") had been carried
+  forward and made the judge reject every later part (same part: 0 moments
+  with them, 5 without). Strong/good tiers use story quality, not the
+  campaign-blended ranking.
+- A selection with unjudged parts (rate limit, network) is no longer cached
+  as final: the next Find clips judges only the missing parts. Stories
+  overlapping by 30 % (was 50 %) are duplicates, since lead-in makes
+  neighbours grow into each other.
+- Gaming cues: lines clearly louder than usual are marked `!`/`!!` from the
+  cached audio timeline, and long stretches without speech are shown. No
+  visual analysis is used; the selection says which signals were used.
+- Complete clips: short stories get up to 8 s of lead-in, stories whose
+  loudest moment is at the very start get their build-up, loud action after
+  the end is kept (up to 6 s); stories the judge rates incomplete are
+  rejected. Each candidate has a breakdown (quality, completeness, hook,
+  context, event, payoff, engagement; campaign fit separately).
+- Diagnostics: selection.json records the discovery funnel (coverage, parts
+  judged/empty/failed/cached, moments, scored, strong/good/review/rejected),
+  every rejection with its reason and below-threshold stories for review;
+  Studio shows them under "Discovery details" with "Add to candidates".
+  Empty results, AI failures and partial analysis are reported as such.
+- The topic field guides story mode instead of replacing it with strict
+  keyword search (automatic mode keeps strict search). The campaign
+  selection key includes the story prompt version.
+- A campaign requirement filed as a duration but worded as a percentage or
+  engagement target (e.g. "MINIMUM 0.75% Engagement") is never used as
+  seconds, is flagged for review on analysis and is not measured as length.
+
 ### Fix: campaign brief analysis failed on real briefs (Groq HTTP 400)
 - Cause: the requirement schema was strict-mode compatible, so Groq checked
   the whole answer and refused it ("Generated JSON does not match the expected

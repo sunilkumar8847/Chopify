@@ -741,6 +741,115 @@ function formatDuration(seconds) {
     return `${hours}h ${String(minutes).padStart(2, "0")}m`;
   return `${minutes}m ${String(remainder).padStart(2, "0")}s`;
 }
+function breakdownLine(c) {
+  const b = c && c.breakdown;
+  if (!b) return "";
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(Number.isInteger(Number(v)) ? 0 : 1) : "–");
+  const parts = [
+    `quality ${n(b.overall)}`,
+    `complete ${n(b.completeness)}`,
+    `hook ${n(b.hook)}`,
+    `context ${n(b.context)}`,
+    `event ${n(b.event)}`,
+    `payoff ${n(b.payoff)}`,
+    `engagement ${n(b.engagement)}`,
+  ];
+  if (b.campaign_relevance !== undefined)
+    parts.push(`campaign fit ${n(b.campaign_relevance)} (separate; ranking ${n(b.ranking)})`);
+  return `<div class="candidate-breakdown">${escapeHTML(parts.join(" · "))}</div>`;
+}
+const DISCOVERY_STATUS = {
+  ok: "Discovery complete",
+  empty: "The AI judge read every part and found no moments",
+  ai_failed: "AI failure: the judge did not answer for any part",
+  partial: "Incomplete analysis: some parts were not judged",
+  all_rejected: "Every moment the AI found was rejected",
+  below_threshold: "Moments were found but none reached the threshold",
+};
+function renderDiscovery(detail) {
+  const box = $("#discovery-details");
+  const selection = detail.selection || {};
+  const d = selection.diagnostics;
+  if (!d) {
+    box.hidden = true;
+    return;
+  }
+  const bad = !["ok"].includes(d.status);
+  $("#discovery-headline").innerHTML = `Discovery details · <span class="${bad ? "discovery-status-bad" : ""}">${escapeHTML(DISCOVERY_STATUS[d.status] || d.status)}</span> · ${d.raw_moments} moments found, ${d.strong + d.good} selected, ${d.needs_review} for review, ${d.rejected} rejected`;
+  const cov = d.coverage || {};
+  const sig = d.signals || {};
+  const pct = (v) => (Number.isFinite(Number(v)) ? `${Math.round(Number(v) * 100)}%` : "–");
+  const row = (label, value) => `<span>${escapeHTML(label)}: <b>${escapeHTML(String(value))}</b></span>`;
+  const funnel = [
+    row("Source", formatDuration(d.source_duration)),
+    row("Transcript span", pct(cov.span_share)),
+    row("Speech", pct(cov.speech_share)),
+    row("Sentences read", `${cov.sentences_in_parts ?? "–"}/${cov.sentences ?? "–"}`),
+    row("Parts judged", `${d.parts_judged}/${d.parts}`),
+    row("From cache", d.parts_from_cache),
+    row("Parts with no moments", d.parts_empty),
+    row("Parts failed", d.parts_failed),
+    row("Raw moments", d.raw_moments),
+    row("Evaluated", d.evaluated),
+    row("Scored", d.scored),
+    row("Distinct", d.distinct),
+    row("Strong", d.strong),
+    row("Good", d.good),
+    row("Needs review", d.needs_review),
+    row("Rejected", d.rejected),
+  ].join("");
+  const reasons = Object.entries(d.rejection_reasons || {});
+  const signals = [
+    "transcript",
+    sig.audio ? `audio loudness (${sig.audio_marked_lines} loud lines marked)` : "no audio timeline",
+    sig.visual ? "visual" : "no visual analysis",
+    sig.scene_labels ? `scene labels: ${sig.scene_labels}` : null,
+  ].filter(Boolean);
+  const shown = new Set((detail.candidates || []).map((c) => `${Number(c.start).toFixed(2)}-${Number(c.end).toFixed(2)}`));
+  const review = (selection.review || []).filter((r) => !shown.has(`${Number(r.start).toFixed(2)}-${Number(r.end).toFixed(2)}`));
+  const rejected = selection.rejected || [];
+  const when = (r) => (r.start === null || r.start === undefined ? "" : `${clock(r.start)}–${clock(r.end)} `);
+  $("#discovery-body").innerHTML =
+    `<div class="funnel">${funnel}</div>` +
+    `<h4>Threshold</h4><p>${escapeHTML(`Selected at ${Number(d.threshold ?? 0).toFixed(2)}+ = ${d.threshold_rule}; strong at ${d.strong_score}+; at most ${d.clip_cap} clips.`)}</p>` +
+    `<h4>Signals used</h4><p>${escapeHTML(signals.join(" · "))}${d.topic ? escapeHTML(` · topic guidance: "${d.topic}"`) : ""}</p>` +
+    (reasons.length
+      ? `<h4>Rejection reasons</h4><ul>${reasons.map(([k, v]) => `<li>${v}× ${escapeHTML(k)}</li>`).join("")}</ul>`
+      : "") +
+    (review.length
+      ? `<h4>Needs review (${review.length})</h4>${review
+          .map(
+            (r, i) =>
+              `<div class="review-item"><span>${escapeHTML(`${when(r)}· ${formatDuration(r.duration)} · ${Number(r.overall).toFixed(1)}/10 · ${r.hook}`)}<br><small>${escapeHTML(r.why || "")}${r.reason ? escapeHTML(` — ${r.reason}`) : ""}</small></span>${r.candidate ? `<button type="button" data-add-review="${i}">Add to candidates</button>` : ""}</div>`,
+          )
+          .join("")}`
+      : "") +
+    (rejected.length
+      ? `<h4>Rejected (${rejected.length})</h4><ul>${rejected
+          .slice(0, 60)
+          .map((r) => `<li>${escapeHTML(`${when(r)}${r.hook ? `${r.hook}: ` : ""}${r.reason}`)}</li>`)
+          .join("")}</ul>`
+      : "") +
+    ((d.part_report || []).length
+      ? `<h4>Parts</h4><ul>${d.part_report
+          .map((p) => `<li>${escapeHTML(`${clock(p.start)}–${clock(p.end)} · ${p.status}${p.cached ? " (cache)" : ""} · ${p.stories} moment(s)${p.summary ? ` — ${p.summary}` : ""}`)}</li>`)
+          .join("")}</ul>`
+      : "");
+  box.hidden = false;
+  box.dataset.review = JSON.stringify(review.map((r) => r.candidate || null));
+}
+async function addReviewCandidate(index) {
+  const list = JSON.parse($("#discovery-details").dataset.review || "[]");
+  const item = list[index];
+  if (!item) return;
+  const candidates = [...state.detail.candidates, { ...item, rank: undefined }].sort(
+    (a, b) => a.start - b.start,
+  );
+  state.detail.candidates = candidates;
+  await saveCandidates(false);
+  notice("Added to the clip candidates.");
+  await selectProject(state.id);
+}
 function renderSelectionSummary(detail) {
   const box = $("#selection-summary");
   const selection = detail.selection || {};
@@ -789,7 +898,14 @@ function renderSelectionSummary(detail) {
       ? Math.max(...durations)
       : null;
   const lines = [];
-  if (!passing) {
+  const diag = selection.diagnostics;
+  if (!passing && diag && diag.status !== "below_threshold") {
+    // Story mode: say what actually happened instead of blaming the score.
+    lines.push(`${DISCOVERY_STATUS[diag.status] || diag.status}.`);
+    if (diag.status === "partial" || diag.status === "ai_failed")
+      lines.push(...(selection.warnings || []).slice(0, 3));
+    lines.push("Open Discovery details below for every part and rejection.");
+  } else if (!passing) {
     lines.push(
       scoreLow === null || scoreHigh === null
         ? "No scored candidates yet."
@@ -819,6 +935,14 @@ function renderSelectionSummary(detail) {
       selection.content_profile;
     if (profile) lines.push(`Footage: ${profile}`);
   }
+  if (passing && diag)
+    lines.push(
+      `Story mode · AI judge ${selection.judge} · ${diag.parts_judged}/${diag.parts} parts read · ${diag.strong} strong, ${diag.good} good, ${diag.needs_review} for review`,
+    );
+  if (passing && diag && diag.status === "partial")
+    lines.push(
+      `Incomplete: ${diag.parts_failed} part(s) were not judged (${(selection.warnings || [])[0] || "AI unavailable"}). Find / refresh clips later to finish them; judged parts are reused.`,
+    );
   const judge = selection.highlights;
   if (judge) {
     const status = {
@@ -919,7 +1043,7 @@ function renderDetail() {
           const i = start + offset;
           const rank = Number.isFinite(Number(c.rank)) ? Number(c.rank) : i + 1;
           const duration = Number(c.duration ?? c.end - c.start);
-          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta">#${rank} · ${Number(c.overall).toFixed(1)}/10 · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div><div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))} (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})</p>` : ""}</details></div><button data-play="${i}">▶ Watch</button></article>`;
+          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta">#${rank} · ${Number(c.overall).toFixed(1)}/10 · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div>${breakdownLine(c)}<div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))}${Array.isArray(c.boundaries.original) && c.boundaries.original.length === 2 ? ` (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})` : ""}</p>` : ""}</details></div><button data-play="${i}">▶ Watch</button></article>`;
         })
         .join("")
     : '<p class="muted">Find clips to see candidates here. You can adjust selection and timing before export.</p>';
@@ -928,6 +1052,7 @@ function renderDetail() {
   $("#candidates-prev").disabled = state.candidatePage === 0;
   $("#candidates-next").disabled = start + CANDIDATES_PER_PAGE >= total;
   renderSelectionSummary(detail);
+  renderDiscovery(detail);
   renderWords();
   updateSelection();
   renderOutputs(detail);
@@ -1343,6 +1468,13 @@ $("#candidates").addEventListener(
     if (button) {
       await watchCandidate(Number(button.dataset.play));
     }
+  }),
+);
+$("#discovery-body").addEventListener(
+  "click",
+  safe(async (event) => {
+    const button = event.target.closest("[data-add-review]");
+    if (button) await addReviewCandidate(Number(button.dataset.addReview));
   }),
 );
 $("#transcript-words").addEventListener("input", (event) => {

@@ -330,6 +330,13 @@ def check(root, campaign_id, project_id, clip_name, generate=None, publication=N
             continue
         if cat in ("discovery.min_duration", "discovery.max_duration"):
             handled.add(r["id"])
+            if cr.not_a_duration(r):
+                results.append(_result(r, "unable_to_verify", "This requirement reads like a "
+                                       "percentage or engagement target, not a clip length; "
+                                       "it cannot be checked on the video file.", "measured",
+                                       fix="Change the requirement's category in the "
+                                       "campaign's Requirements tab."))
+                continue
             if not isinstance(r["value"], (int, float)):
                 results.append(_result(r, "unable_to_verify", "The requirement has no "
                                        "number of seconds.", "measured",

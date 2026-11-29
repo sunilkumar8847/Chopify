@@ -795,3 +795,45 @@ def test_clip_mode_setting_defaults_to_story_and_saves(browser, studio, tmp_path
         time.sleep(0.2)
     assert projects.read_project(folder)["options"]["clip_mode"] == "auto"
     assert not [c for c in browser.console if c["level"] == "error"] and browser.exceptions == []
+
+
+def test_story_candidates_render_with_breakdown_and_discovery_details(browser, studio):
+    """Regression: story-mode candidates have boundary notes without
+    ``original``; the list crashed and showed a stale "No scored candidates"."""
+    import story
+    from test_story import FakeJudge, proposal, talk
+    state = projects.create_project(studio.app.root, URL, {"clip_mode": "story"})
+    path = projects.project_path(studio.app.root, state["id"])
+    (path / "transcript.json").write_text(json.dumps({"words": talk(900), "duration": 900.0}),
+                                          encoding="utf-8")
+    stats = story.select(path, FakeJudge(lambda first: [] if first else [
+        proposal(5, 12, 9, title="Shark attack"), proposal(40, 47, 8, title="Car chase"),
+        proposal(60, 67, 4, title="Weak walk"),
+        {**proposal(20, 26), "coherence_score": 1, "title": "Half story"}]), min_score=8.0)
+    legacy = json.loads((path / "segments.json").read_text(encoding="utf-8"))
+    legacy[0]["boundaries"].pop("original")                 # the shape that crashed
+    (path / "segments.json").write_text(json.dumps(legacy), encoding="utf-8")
+    projects.update_project(path, lambda s: s.update(status="review", selection=stats))
+    open_studio(browser, studio)
+    browser.evaluate(f"selectProject('{state['id']}')", await_promise=True)
+    browser.wait("document.querySelectorAll('#candidates .candidate').length > 0", timeout=10)
+    assert browser.exceptions == []
+    cards = browser.evaluate("document.querySelectorAll('#candidates .candidate').length")
+    assert cards == len(legacy) == int(browser.evaluate(
+        "document.querySelector('#candidate-count').textContent"))
+    summary = browser.evaluate("document.querySelector('#selection-summary').textContent")
+    assert f"2 clips at {stats['threshold']:.1f}+" in summary and "No scored" not in summary
+    text = browser.evaluate("document.querySelector('#candidates').textContent")
+    titles = browser.evaluate("[...document.querySelectorAll('#candidates [data-field=hook]')]"
+                              ".map(e => e.value)")
+    assert titles == ["Shark attack", "Car chase"]
+    assert "complete " in text and "event " in text and "payoff " in text
+    headline = browser.evaluate("document.querySelector('#discovery-headline').textContent")
+    assert "4 moments found" in headline and "1 for review" in headline
+    body = browser.evaluate("document.querySelector('#discovery-body').textContent")
+    assert "incomplete story" in body and "Weak walk" in body and "no visual analysis" in body
+    browser.evaluate("document.querySelector('[data-add-review=\"0\"]').click()")
+    browser.wait("document.querySelectorAll('#candidates .candidate').length === 3", timeout=10)
+    saved = json.loads((path / "segments.json").read_text(encoding="utf-8"))
+    assert [s["hook"] for s in saved] == ["Shark attack", "Car chase", "Weak walk"]
+    assert browser.exceptions == []

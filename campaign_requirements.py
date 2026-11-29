@@ -46,13 +46,21 @@ import campaigns
 
 SCHEMA_NAME = "chopify.campaign_requirements"
 SCHEMA_VERSION = 1
-PROMPT_VERSION = "campaign-req-1"
+PROMPT_VERSION = "campaign-req-2"
 DEFAULT_ROUTE = "groq:openai/gpt-oss-20b"
 CHUNK_CHARS = 5000          # with the prompt, < ~7,000 tokens per request (Groq free
                             # plan: 8,000 tokens/minute for gpt-oss-20b)
 EARLIER_CHARS = 1500
 CONTEXT_CHARS = 600
 MAX_PARTS = 40
+# At most this many instruction lines per AI request: a dense guide (one rule per
+# line) otherwise yields 30+ requirements in one answer and runs out of output.
+MAX_LINES_PER_PART = 12
+MAX_ITEMS = 20                    # asked of the model per answer
+MAX_SPLIT_DEPTH = 2               # a part that keeps failing is halved up to twice
+MAX_REPAIR_ITEMS = 12             # items sent in one targeted repair request
+REQUIRED_FIELDS = ("category", "instruction", "value", "type", "verification", "confidence",
+                   "quote", "status", "applies_to")
 MAX_SOURCE_CHARS = 200_000
 LOW_CONFIDENCE = 0.6
 
@@ -147,6 +155,9 @@ SYSTEM = (
     "(R1, R2, ...) from the list of requirements already found.\n"
     "9. 'unclear': passages that might be instructions but cannot be classified, with the "
     "question to ask.\n"
+    f"10. Give EVERY field for EVERY requirement. At most {MAX_ITEMS} requirements per answer: "
+    "if the text has more, list the most important ones and add the rest to 'unclear' with "
+    "the question \"more instructions\".\n"
     "Categories (use the key):\n"
     + "\n".join(f"- {key}: {label} ({guide})" for key, label, guide, _s in TAXONOMY
                 if key != "restrictions.unclassified")
@@ -167,9 +178,11 @@ RESPONSE_SCHEMA = {
                 "status": {"type": "string", "enum": list(STATUSES)},
                 "applies_to": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["category", "instruction", "value", "type", "verification",
-                         "confidence", "quote", "status", "applies_to"],
-            "additionalProperties": False}},
+            # Only what cannot be recovered is required: the schema is deliberately
+            # NOT strict-mode compatible, so Groq answers in JSON mode and Chopify
+            # validates every item itself (strict mode rejects the WHOLE answer
+            # with HTTP 400 when a single item misses a field).
+            "required": ["category", "instruction", "quote"]}},
         "conflicts": {"type": "array", "items": {
             "type": "object",
             "properties": {"quotes": {"type": "array", "items": {"type": "string"}},
@@ -315,11 +328,16 @@ def version(campaign_id, number):
 # --------------------------------------------------------------- sources
 
 def _xml_text(data, para_tag):
-    text = re.sub(rf"</{para_tag}>", "\n", data.decode("utf-8", "replace"))
+    text = data.decode("utf-8", "replace")
+    text = re.sub(r"<w:br[^>]*/>|<a:br[^>]*/>", "\n", text)       # line breaks in a paragraph
+    text = re.sub(r"<w:tab[^>]*/>", "\t", text)                     # tabs
+    text = re.sub(r"</w:p>\s*</w:tc>", "</w:tc>", text)              # one cell = one value
+    text = text.replace("</w:tc>", "\t").replace("</w:tr>", "\n")    # table cells and rows
+    text = re.sub(rf"</{para_tag}>", "\n", text)
     text = re.sub(r"<[^>]+>", "", text)
     for a, b in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")):
         text = text.replace(a, b)
-    return text
+    return re.sub(r"\t+\n", "\n", text)
 
 
 def _pdf_text(path):
@@ -398,9 +416,11 @@ def sources(campaign):
     return found, skipped
 
 
-def split(text, size=None):
-    """[(start, end)] parts on paragraph/line boundaries, each <= size."""
+def split(text, size=None, max_lines=None):
+    """[(start, end)] parts on paragraph/line boundaries: each at most ``size``
+    characters and ``max_lines`` instruction-like lines (dense documents)."""
     size = size or CHUNK_CHARS
+    max_lines = max_lines or MAX_LINES_PER_PART
     parts, start, n = [], 0, len(text)
     while start < n:
         end = min(n, start + size)
@@ -410,9 +430,31 @@ def split(text, size=None):
                 cut = text.rfind(". ", start, end) + 1
             if cut > start + size // 3:
                 end = cut
+        # cap the number of instruction lines in this part
+        counted, pos = 0, start
+        while pos < end:
+            nl = text.find("\n", pos, end)
+            line_end = end if nl < 0 else nl + 1
+            if len(re.findall(r"[A-Za-z0-9]+", text[pos:line_end])) >= 3:
+                counted += 1
+                if counted > max_lines and pos > start:
+                    end = pos
+                    break
+            pos = line_end
         parts.append((start, end))
         start = end
     return parts or [(0, 0)]
+
+
+def halves(text, start, end):
+    """Split one part in two on a line boundary (for a part that keeps failing)."""
+    middle = start + (end - start) // 2
+    cut = text.rfind("\n", start, middle + 1)
+    if cut <= start:
+        cut = text.find("\n", middle, end)
+    if cut <= start or cut >= end - 1:
+        return None
+    return [(start, cut + 1), (cut + 1, end)]
 
 
 # ----------------------------------------------------------- quotations
@@ -560,53 +602,121 @@ def _new_id():
     return f"req_{secrets.token_hex(5)}"
 
 
+CONFIDENCE_WORDS = {"very high": 0.95, "high": 0.85, "medium": 0.6, "moderate": 0.6,
+                    "low": 0.3, "very low": 0.1}
+
+
 def _confidence(value):
+    """(0-1 confidence, problem or None). Missing or invalid becomes 0 - unknown,
+    never a made-up certainty."""
+    if value is None or value == "":
+        return 0.0, "Confidence was missing."
+    if isinstance(value, bool):
+        return 0.0, f"Confidence '{value}' was not a number."
+    if isinstance(value, str):
+        word = CONFIDENCE_WORDS.get(value.strip().lower().rstrip("%"))
+        if word is not None:
+            return word, None
+        value = value.strip().rstrip("%")
     try:
         number = float(value)
     except (TypeError, ValueError):
-        return 0.5, "Confidence was missing."
-    if 1 < number <= 100:
-        number /= 100
-    return max(0.0, min(1.0, number)), None
+        return 0.0, f"Confidence '{value}' was not a number."
+    if number != number or number < 0 or number > 100:        # NaN or out of range
+        return 0.0, f"Confidence {value} was out of range."
+    if number > 1:
+        number /= 100                                          # 85 -> 0.85
+    return round(number, 2), None
+
+
+def _platforms(raw):
+    """(valid platforms, rejected values)."""
+    if raw in (None, "", []):
+        return [], []
+    values = re.split(r"[,\s/]+", raw) if isinstance(raw, str) else raw
+    if not isinstance(values, list):
+        return [], [str(raw)]
+    good, bad = [], []
+    for v in values:
+        name = PLATFORM_NAMES.get(str(v).strip().lower())
+        if name and name not in good:
+            good.append(name)
+        elif not name and str(v).strip() and str(v).strip().lower() not in ("all", "any",
+                                                                             "everywhere"):
+            bad.append(str(v).strip())
+    return good, bad
 
 
 def clean_item(raw, source, origin="ai"):
-    """A validated requirement (repairs what it can; notes every repair)."""
+    """A schema-valid requirement from one AI item (repairs what it can).
+
+    Every missing or invalid field is named in ``notes`` and ``missing``; such
+    an item is never 'confirmed' - it becomes 'requires_clarification' so the
+    user sees it. Quotations are never invented: a missing one stays empty.
+    Raises ValueError only when there is nothing to show (no text at all)."""
+    if isinstance(raw, str):
+        raw = {"instruction": raw} if raw.strip() else {}
     if not isinstance(raw, dict):
         raise ValueError("not an object")
-    notes = []
-    category, note = _category(raw.get("category"))
-    notes += [note] if note else []
+    notes, missing = [], [f for f in REQUIRED_FIELDS if raw.get(f) in (None, "")]
+    if "applies_to" in missing and isinstance(raw.get("applies_to"), list):
+        missing.remove("applies_to")
+    if raw.get("applies_to") == [] and "applies_to" in missing:
+        missing.remove("applies_to")
+    if raw.get("value") in (None, "") and "value" in missing:
+        missing.remove("value")                          # derived from the instruction below
+    if raw.get("category") in (None, ""):
+        category = "restrictions.unclassified"
+    else:
+        category, note = _category(raw.get("category"))
+        if note:
+            notes.append(note)
+            missing.append("category")
     quote = str(raw.get("quote") or "").strip()
     instruction = str(raw.get("instruction") or "").strip() or quote
     if not instruction:
         raise ValueError("no instruction or quotation")
     fields = {}
-    for name, default in (("type", "soft"), ("verification", "manual"), ("status", "ambiguous")):
-        value = _ALIASES[name].get(str(raw.get(name) or "").strip().lower())
+    for name, default in (("type", "soft"), ("verification", "manual"),
+                          ("status", "requires_clarification")):
+        given = raw.get(name)
+        value = _ALIASES[name].get(str(given or "").strip().lower())
         if value is None:
             value = default
-            notes.append(f"{name.title()} was missing or invalid; set to '{default}'.")
+            if given not in (None, ""):
+                notes.append(f"{name.title()} '{given}' is not valid; set to '{default}'.")
+                missing.append(name)
+            else:
+                notes.append(f"{name.title()} was missing; set to '{default}' until you review it.")
         fields[name] = value
     confidence, note = _confidence(raw.get("confidence"))
-    notes += [note] if note else []
+    if note:
+        notes.append(note)
+        if raw.get("confidence") not in (None, ""):
+            missing.append("confidence")
     value, note = normalize(category, raw.get("value") if raw.get("value") not in (None, "")
                             else instruction)
     if note:
         notes.append(note)
         if fields["status"] == "confirmed":
             fields["status"] = "ambiguous"
-    applies = []
-    for p in raw.get("applies_to") or []:
-        name = PLATFORM_NAMES.get(str(p).strip().lower())
-        if name and name not in applies:
-            applies.append(name)
+    applies, rejected = _platforms(raw.get("applies_to"))
+    if rejected:
+        notes.append("Not a platform Chopify knows (ignored): " + ", ".join(rejected[:5]))
+    if not quote and origin == "ai":
+        notes.append("No quotation was given: find the sentence in the brief that supports "
+                     "this, or remove it.")
+    missing = list(dict.fromkeys(missing))
     item = {"id": _new_id(), "category": category, "instruction": instruction[:2000],
-            "value": value, **fields, "confidence": round(confidence, 2),
+            "value": value, **fields, "confidence": confidence,
             "quote": quote[:2000], "quote_found": False, "applies_to": applies,
             "source": {"id": source["id"], "name": source["name"]},
             "origin": origin, "edited": False, "notes": notes}
+    if missing:
+        item["missing"] = missing
     _check_quote(item, source["text"])
+    if (missing or not quote) and origin == "ai":
+        item["status"] = "requires_clarification"
     if item["confidence"] < LOW_CONFIDENCE and item["status"] == "confirmed":
         item["status"] = "ambiguous"
         item["notes"].append("Low confidence.")
@@ -781,38 +891,117 @@ def _valid_answer(data):
             "unclear": data.get("unclear") if isinstance(data.get("unclear"), list) else []}
 
 
-def _call(generate, user, sleep, log):
-    """One part: retries rate limits and repairs malformed answers once."""
-    from ai.base import QuotaExhausted, RateLimited, TemporaryError, AIError
+OUTPUT_FORMAT = re.compile(r"json_validate_failed|generated json|failed to validate json|"
+                           r"does not (match|validate)|failed_generation|invalid json|"
+                           r"did not return valid json|max_completion_tokens|length", re.I)
+
+
+NOT_A_CONFLICT = re.compile(r"\bno (direct |real |actual )?conflict|not (a |really a )?"
+                            r"conflict|is consistent with|are consistent|no contradiction", re.I)
+
+
+class _Malformed(Exception):
+    """The model's output for one part could not be used (format, not access)."""
+
+
+def _short(exc, limit=220):
+    text = re.sub(r"\s+", " ", str(exc)).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _call(generate, user, sleep, log, system=None, schema=None, valid=None):
+    """One AI request: waits out rate limits, re-asks once for a malformed
+    answer, and raises _Malformed when the output still cannot be used.
+    Access problems (quota, key, policy, bad request) raise AnalysisFailed."""
+    from ai.base import (AIError, InvalidOutput, PermanentError, QuotaExhausted, RateLimited,
+                         TemporaryError)
+    system, schema, valid = system or SYSTEM, schema or RESPONSE_SCHEMA, valid or _valid_answer
     prompt, repaired, waits = user, False, 0
     while True:
+        problem = None
         try:
-            data = generate(SYSTEM, prompt, RESPONSE_SCHEMA)
+            data = generate(system, prompt, schema)
         except QuotaExhausted as exc:
-            raise AnalysisFailed(f"The AI quota is used up: {exc} Try again later; nothing "
-                                 "was changed.") from exc
+            raise AnalysisFailed(f"The AI quota is used up ({_short(exc, 160)}). Try again "
+                                 "later; nothing was changed.") from exc
         except (RateLimited, TemporaryError) as exc:
             if waits >= 2:
-                raise AnalysisFailed(f"The AI service kept failing: {exc} Nothing was "
-                                     "changed; answers received so far are cached.") from exc
+                raise AnalysisFailed(f"The AI service kept failing ({_short(exc, 160)}). Nothing "
+                                     "was changed; answers received so far are cached.") from exc
             waits += 1
             delay = min(65, float(getattr(exc, "retry_after", None) or 20))
             log(f"Waiting {delay:.0f} s ({exc.kind}).")
             sleep(delay)
             continue
+        except InvalidOutput as exc:
+            data, problem = None, _short(exc)
+        except PermanentError as exc:
+            if not OUTPUT_FORMAT.search(str(exc)):
+                raise AnalysisFailed(f"The AI service refused the request ({_short(exc, 160)}). "
+                                     "Nothing was changed.") from exc
+            data, problem = None, _short(exc)          # Groq rejected the model's own output
         except AIError as exc:
-            raise AnalysisFailed(f"The AI request was refused: {exc} Nothing was "
-                                 "changed.") from exc
-        answer = _valid_answer(data)
+            raise AnalysisFailed(f"The AI request could not be made ({_short(exc, 160)}). "
+                                 "Nothing was changed.") from exc
+        answer = valid(data) if data is not None else None
         if answer is not None:
             return answer, repaired
+        detail = problem or "the answer was not the expected JSON object"
         if repaired:
-            raise AnalysisFailed("The AI returned malformed answers twice for the same part. "
-                                 "Nothing was changed; try again.")
+            raise _Malformed(detail)
         repaired = True
-        log("Malformed AI answer; asking again.")
-        prompt = (user + "\n\nYour previous answer was not valid. Reply with ONLY a JSON object "
-                  "with the keys requirements, conflicts and unclear, as specified.")
+        log(f"The AI's answer could not be used ({detail}); asking again.")
+        prompt = (user + "\n\nYour previous answer could not be used: " + detail[:200]
+                  + f"\nReply with ONLY one JSON object with the keys requirements, conflicts "
+                  f"and unclear. Give every field for every requirement and at most "
+                  f"{MAX_ITEMS} requirements.")
+
+
+REPAIR_SYSTEM = (
+    "You complete campaign requirements that were returned with missing or invalid fields. "
+    "For each item id, return all fields: category (a key from the list), instruction, value, "
+    "type (hard|soft|info), verification (automatic|ai_assisted|manual), confidence (0-1), "
+    "quote (copied character for character from the TEXT, or an empty string if the TEXT "
+    "does not state it), status (confirmed|ambiguous|requires_clarification) and applies_to "
+    "(platforms: youtube, tiktok, instagram, x; empty = all). Never invent a quotation.\n"
+    "Categories:\n" + "\n".join(f"- {k}" for k, _l, _g, _s in TAXONOMY))
+REPAIR_SCHEMA = {"type": "object", "required": ["items"], "properties": {"items": {
+    "type": "array", "items": {"type": "object", "required": ["id"],
+                               "properties": {f: {} for f in ("id",) + REQUIRED_FIELDS}}}}}
+
+
+def _repair_valid(data):
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return {"items": [i for i in data["items"] if isinstance(i, dict)]}
+    return None
+
+
+def repair_items(generate, source, part_text, pairs, sleep, log):
+    """One targeted request for the items of a part that came back incomplete.
+
+    ``pairs`` is [(raw item, cleaned item)]. Returns {index: completed raw}.
+    Failures are not fatal: the items simply stay flagged for review."""
+    lines = []
+    for n, (raw, item) in enumerate(pairs[:MAX_REPAIR_ITEMS], 1):
+        known = {k: raw.get(k) for k in REQUIRED_FIELDS if isinstance(raw, dict)
+                 and raw.get(k) not in (None, "")}
+        known.setdefault("instruction", item["instruction"])
+        lines.append(f"I{n}: {json.dumps(known, ensure_ascii=False)[:600]} "
+                     f"(missing or invalid: {', '.join(item.get('missing') or ['quote'])})")
+    user = (f"Source: {source['name']}\nTEXT:\n<<<\n{part_text}\n>>>\n\nItems to complete:\n"
+            + "\n".join(lines))
+    try:
+        answer, _ = _call(generate, user, sleep, log, REPAIR_SYSTEM, REPAIR_SCHEMA, _repair_valid)
+    except (_Malformed, AnalysisFailed) as exc:
+        log(f"Completing {len(pairs)} incomplete item(s) failed ({_short(exc, 120)}); they "
+            "are kept and marked for review.")
+        return {}
+    out = {}
+    for item in answer["items"]:
+        m = re.fullmatch(r"I(\d+)", str(item.get("id", "")).strip().upper())
+        if m and 1 <= int(m[1]) <= len(lines):
+            out[int(m[1]) - 1] = item
+    return out
 
 
 def analysis_key(campaign, found, route):
@@ -842,7 +1031,7 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
             if (doc and doc["analysis"].get("key") == key
                     and (doc["state"] == "approved" or not doc.get("user_modified"))):
                 return {"unchanged": True, "state": doc["state"]}
-    plan = [(s, a, b) for s in found_sources for a, b in split(s["text"])]
+    plan = [(s, a, b, 0) for s in found_sources for a, b in split(s["text"])]
     if len(plan) > MAX_PARTS:
         raise RequirementsError(f"This brief and its documents need {len(plan)} AI requests; "
                                 f"the limit is {MAX_PARTS}. Remove long reference documents "
@@ -855,18 +1044,40 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
 
     counter = {s["id"]: 0 for s in found_sources}
     totals = {s["id"]: sum(1 for x in plan if x[0] is s) for s in found_sources}
-    for n, (source, start, end) in enumerate(plan, 1):
+    incomplete_parts, repairs = [], 0
+    queue = list(plan)
+    n = 0
+    while queue:
+        source, start, end, depth = queue.pop(0)
+        n += 1
         counter[source["id"]] += 1
+        label = f"{source['name']} part {counter[source['id']]}"
         if progress:
-            progress(n - 1, len(plan), f"Analysing {source['name']} "
+            progress(n - 1, n + len(queue), f"Analysing {source['name']} "
                      f"(part {counter[source['id']]} of {totals[source['id']]})")
         own = source["text"][start:end]
         ckey = _sha(json.dumps([PROMPT_VERSION, route, source["id"], own]))[:32]
         answer = cache.get(ckey)
         if answer is None:
-            answer, repaired = _call(generate, _prompt(campaign, source, counter[source["id"]],
-                                                       totals[source["id"]], start, end, reqs),
-                                     sleep, warnings.append)
+            try:
+                answer, _ = _call(generate, _prompt(campaign, source, counter[source["id"]],
+                                                    totals[source["id"]], start, end, reqs),
+                                  sleep, warnings.append)
+            except _Malformed as exc:
+                calls += 2
+                pieces = halves(source["text"], start, end) if depth < MAX_SPLIT_DEPTH else None
+                if pieces:
+                    warnings.append(f"The AI's answer for {label} could not be used "
+                                    f"({_short(exc, 160)}); analysing it in two smaller parts.")
+                    totals[source["id"]] += 1
+                    counter[source["id"]] -= 1
+                    queue[:0] = [(source, a, b, depth + 1) for a, b in pieces]
+                else:
+                    warnings.append(f"{label} could not be analysed ({_short(exc, 160)}). Its "
+                                    "lines are listed as unclassified instructions for review.")
+                    incomplete_parts.append({"source": source["name"], "start": start,
+                                             "end": end, "reason": _short(exc, 300)})
+                continue
             calls += 1
             cache[ckey] = answer
             folder.mkdir(parents=True, exist_ok=True)
@@ -875,16 +1086,52 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
             cached += 1
         part_text = source
         earlier = list(reqs)
-        dropped = 0
+        pairs, dropped = [], []
         for raw in answer["requirements"]:
             try:
-                reqs.append(clean_item(raw, part_text))
+                pairs.append((raw, clean_item(raw, part_text)))
             except ValueError:
-                dropped += 1
+                dropped.append(raw)
+        broken = [i for i, (_r, item) in enumerate(pairs)
+                  if item.get("missing") or not item["quote"]]
+        if broken:
+            rkey = _sha(json.dumps([PROMPT_VERSION, "repair", route, source["id"], own,
+                                    [pairs[i][0] for i in broken]], default=str))[:32]
+            fixed = cache.get(rkey)
+            if fixed is None:
+                fixed = repair_items(generate, source, own, [pairs[i] for i in broken], sleep,
+                                     warnings.append)
+                calls += 1
+                repairs += 1
+                cache[rkey] = {str(k): v for k, v in fixed.items()}
+                campaigns._write_json(cache_path, cache)
+            fixed = {int(k): v for k, v in fixed.items()}
+            done = 0
+            for slot, i in enumerate(broken[:MAX_REPAIR_ITEMS]):
+                patch = fixed.get(slot)
+                if not patch:
+                    continue
+                raw = pairs[i][0] if isinstance(pairs[i][0], dict) else {
+                    "instruction": str(pairs[i][0])}
+                merged = {**{k: v for k, v in patch.items() if k in REQUIRED_FIELDS},
+                          **{k: v for k, v in raw.items() if v not in (None, "", [])}}
+                merged["instruction"] = raw.get("instruction") or patch.get("instruction")
+                try:
+                    item = clean_item(merged, part_text)
+                except ValueError:
+                    continue
+                if not item.get("missing") and item["quote"]:
+                    item["notes"].append("Missing fields were completed by a second AI request.")
+                    done += 1
+                pairs[i] = (merged, item)
+            still = len(broken) - done
+            warnings.append(f"{len(broken)} item(s) in {label} came back incomplete; {done} "
+                            f"completed, {still} kept and marked 'requires clarification'.")
+        reqs += [item for _raw, item in pairs]
         if dropped:
-            warnings.append(f"{dropped} unusable item(s) in {source['name']} part "
-                            f"{counter[source['id']]} (no instruction or quotation); the "
-                            "coverage check below lists any line they may have covered.")
+            warnings.append(f"{len(dropped)} empty item(s) in {label} had no text at all "
+                            f"({_short(json.dumps(dropped, default=str), 120)}); the coverage "
+                            "check below lists any line they may have covered.")
         new = reqs[len(earlier):]
         for c in answer["conflicts"]:
             if not isinstance(c, dict):
@@ -898,11 +1145,16 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
                 m = re.fullmatch(r"R(\d+)", str(ref).strip())
                 if m and 1 <= int(m[1]) <= len(earlier) and earlier[int(m[1]) - 1]["id"] not in ids:
                     ids.append(earlier[int(m[1]) - 1]["id"])
+            reason = str(c.get("reason") or "Contradictory instructions.")[:500]
+            # The model sometimes "reports" a conflict and says in the same breath that
+            # there is none: keep it visible, but do not let it block approval.
+            not_one = bool(NOT_A_CONFLICT.search(reason))
             conflicts.append({"id": f"cf_{secrets.token_hex(4)}", "kind": "ai",
                               "requirement_ids": ids,
                               "quotes": [str(q)[:500] for q in c.get("quotes") or []][:4],
-                              "reason": str(c.get("reason") or "Contradictory instructions.")[:500],
-                              "resolved": False, "resolution": None})
+                              "reason": reason, "resolved": not_one,
+                              "resolution": ("The AI said this is not a real conflict; "
+                                             "reopen it if you disagree.") if not_one else None})
         for u in answer["unclear"]:
             if not isinstance(u, dict) or not str(u.get("quote") or "").strip():
                 continue
@@ -916,11 +1168,11 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
             item = clean_item({"category": "restrictions.unclassified", "quote": u["quote"],
                                "instruction": str(u["quote"])[:500], "value": "",
                                "type": "info", "verification": "manual", "confidence": 0.3,
-                               "status": "requires_clarification"}, part_text)
+                               "status": "requires_clarification", "applies_to": []}, part_text)
             item["notes"].append(f"Question: {question}")
             reqs.append(item)
     if progress:
-        progress(len(plan), len(plan), "Checking coverage and conflicts")
+        progress(n, n, "Checking coverage and conflicts")
 
     reqs = _dedupe(reqs)
     for source in found_sources:
@@ -928,7 +1180,8 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
             item = clean_item({"category": "restrictions.unclassified", "quote": line,
                                "instruction": line, "value": "", "type": "info",
                                "verification": "manual", "confidence": 0,
-                               "status": "requires_clarification"}, source, origin="coverage")
+                               "status": "requires_clarification", "applies_to": []}, source,
+                              origin="coverage")
             item["notes"] = ["The AI did not extract this line. Classify it, or remove it if "
                              "it is not an instruction."]
             reqs.append(item)
@@ -948,11 +1201,13 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
                                      "parts": totals[s["id"]], "truncated": s.get("truncated",
                                                                                  False)}
                                     for s in found_sources],
-                        "skipped": skipped, "parts": len(plan), "calls": calls,
+                        "skipped": skipped, "parts": n, "calls": calls,
                         "cached_parts": cached, "warnings": warnings,
+                        "repair_requests": repairs, "incomplete_parts": incomplete_parts,
                         "started": started, "finished": now},
            "requirements": reqs, "conflicts": conflicts, "removed": [],
            "history": [{"at": now, "action": "analysed", "calls": calls}]}
+    validate_document(doc)                         # only schema-valid drafts are saved
     with _lock:
         current = _read(folder / "draft.json")
         if current and current.get("user_modified") and not replace_draft:
@@ -967,6 +1222,50 @@ def analyze(campaign_id, generate=None, replace_draft=False, force=False, sleep=
     applog.info("campaign.analysis", f"Campaign brief analysed: {len(reqs)} requirements, "
                 f"{calls} AI calls, {cached} cached parts", campaign=campaign_id)
     return doc
+
+
+def validate_document(doc):
+    """Raise RequirementsError unless every requirement is schema-valid."""
+    problems = []
+    ids = set()
+    for n, r in enumerate(doc.get("requirements") or [], 1):
+        where = f"requirement {n}"
+        if not isinstance(r, dict):
+            problems.append(f"{where} is not an object")
+            continue
+        if not isinstance(r.get("id"), str) or not REQ_ID.match(r["id"]) or r["id"] in ids:
+            problems.append(f"{where}: bad or duplicate id")
+        ids.add(r.get("id"))
+        if r.get("category") not in CATEGORIES:
+            problems.append(f"{where}: unknown category")
+        if not isinstance(r.get("instruction"), str) or not r["instruction"].strip():
+            problems.append(f"{where}: no instruction")
+        for name, allowed in (("type", TYPES), ("verification", VERIFICATIONS),
+                              ("status", STATUSES)):
+            if r.get(name) not in allowed:
+                problems.append(f"{where}: invalid {name}")
+        c = r.get("confidence")
+        if isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1:
+            problems.append(f"{where}: invalid confidence")
+        if not isinstance(r.get("quote"), str):
+            problems.append(f"{where}: quote is not text")
+        if r.get("quote_found") not in (False, "exact", "approximate"):
+            problems.append(f"{where}: invalid quote_found")
+        if r.get("quote_found") and not r.get("quote"):
+            problems.append(f"{where}: quotation marked found but empty")
+        if not isinstance(r.get("applies_to"), list) or any(
+                p not in campaigns.PLATFORMS for p in r["applies_to"]):
+            problems.append(f"{where}: invalid applies_to")
+        if not isinstance(r.get("source"), dict) or "id" not in r["source"]:
+            problems.append(f"{where}: no source")
+        if r.get("status") == "confirmed" and not r.get("quote_found") and r.get("origin") != "user":
+            problems.append(f"{where}: confirmed without a verified quotation")
+    for c in doc.get("conflicts") or []:
+        if any(i not in ids for i in c.get("requirement_ids") or []):
+            problems.append("a conflict refers to a missing requirement")
+    if problems:
+        raise RequirementsError("The requirements could not be saved because they are not "
+                                "valid: " + "; ".join(problems[:5]))
 
 
 # ---------------------------------------------------------------- review
@@ -1064,6 +1363,7 @@ def save_draft(campaign_id, requirements, conflicts, revision):
         now = time.time()
         draft.update(requirements=reqs, conflicts=out + values, removed=removed,
                      updated=now, revision=int(draft["revision"]) + 1, user_modified=True)
+        validate_document(draft)
         draft["history"].append({"at": now, "action": "edited"})
         campaigns._write_json(folder / "draft.json", draft)
         _summarise(campaign_id)

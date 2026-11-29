@@ -97,11 +97,22 @@ def part(prompt):
 
 
 class FakeAI:
-    def __init__(self, answer=None):
+    """Extraction requests go to ``answer``; targeted repair requests (Phase 11
+    fix) to ``repair`` (default: completes nothing)."""
+    def __init__(self, answer=None, repair=None):
         self.prompts = []
+        self.repairs = []
         self.answer = answer or (lambda prompt, n: fake_extract(part(prompt)))
+        self.repair = repair or (lambda prompt: {"items": []})
 
     def __call__(self, system, user, schema):
+        if system == cr.REPAIR_SYSTEM:
+            assert schema == cr.REPAIR_SCHEMA
+            self.repairs.append(user)
+            result = self.repair(user)
+            if isinstance(result, Exception):
+                raise result
+            return result
         assert system == cr.SYSTEM and schema == cr.RESPONSE_SCHEMA
         self.prompts.append(user)
         result = self.answer(user, len(self.prompts))
@@ -124,7 +135,7 @@ def test_complete_brief_extraction_keeps_quotes_exact_and_brief_unchanged():
     c = campaign()
     ai = FakeAI()
     doc = cr.analyze(c["id"], generate=ai)
-    assert len(ai.prompts) == 1
+    assert len(ai.prompts) == len(cr.split(BRIEF)) == 2    # at most 12 instruction lines a part
     assert campaigns.load(c["id"])["brief"] == BRIEF
     assert doc["state"] == "draft" and doc["schema_version"] == cr.SCHEMA_VERSION
     for r in doc["requirements"]:
@@ -288,22 +299,37 @@ def test_malformed_answers_are_repaired_or_retried():
         ]
         return out
     doc = cr.analyze(campaign()["id"], generate=FakeAI(answer))
-    assert len(calls) == 2 and "previous answer was not valid" in calls[1]
+    assert "previous answer could not be used" in calls[1]
     fixed = next(r for r in doc["requirements"] if r["instruction"] == "x")
     assert fixed["category"] == "discovery.hook" and fixed["type"] == "hard"
     assert fixed["verification"] == "manual" and fixed["confidence"] == 0.85
-    assert fixed["status"] == "confirmed" and fixed["applies_to"] == ["x"]
-    assert any("Verification" in n for n in fixed["notes"])
+    # an invalid enum is never silently accepted: the item is flagged for review
+    assert fixed["status"] == "requires_clarification" and "verification" in fixed["missing"]
+    assert fixed["applies_to"] == ["x"]
+    assert any("Verification 'robot' is not valid" in n for n in fixed["notes"])
+    assert any("myspace" in n for n in fixed["notes"])                  # rejected platform
     unknown = next(r for r in doc["requirements"] if r["instruction"] == "Unknown kind")
     assert unknown["category"] == "restrictions.other"
-    assert any("2 unusable item(s)" in w for w in doc["analysis"]["warnings"])
+    assert unknown["status"] == "requires_clarification"
+    garbage = next(r for r in doc["requirements"] if r["instruction"] == "garbage")
+    assert garbage["status"] == "requires_clarification"                # kept, not dropped
+    assert any("empty item(s)" in w for w in doc["analysis"]["warnings"])
+    cr.validate_document(doc)
 
 
-def test_malformed_twice_fails_without_creating_a_draft():
+def test_a_part_that_stays_malformed_is_split_then_listed_for_review():
     c = campaign()
-    with pytest.raises(cr.AnalysisFailed, match="malformed"):
-        cr.analyze(c["id"], generate=FakeAI(lambda p, n: {"nope": 1}))
-    assert cr.state(c["id"])["status"] == "not_analyzed"
+    ai = FakeAI(lambda p, n: {"nope": 1})
+    doc = cr.analyze(c["id"], generate=ai)
+    # each part: 2 tries, then halves (2 tries each), then quarters...
+    assert len(ai.prompts) > 4
+    assert doc["analysis"]["incomplete_parts"]
+    lines = [line for line in BRIEF.splitlines() if len(line.split()) >= 4]
+    flagged = {r["quote"] for r in doc["requirements"]
+               if r["category"] == "restrictions.unclassified"}
+    assert all(line in flagged for line in lines)                       # nothing lost
+    assert all(r["status"] == "requires_clarification" for r in doc["requirements"])
+    cr.validate_document(doc)
 
 
 def test_rate_limits_wait_and_retry():

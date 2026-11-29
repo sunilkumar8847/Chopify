@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fix: campaign brief analysis failed on real briefs (Groq HTTP 400)
+- Cause: the requirement schema was strict-mode compatible, so Groq checked
+  the whole answer and refused it ("Generated JSON does not match the expected
+  schema ... /requirements/28 ... missing properties") when one item of a long
+  list (a dense guide gave ~29 items, at the output limit) lacked fields;
+  Chopify then stopped without a retry.
+- The schema now requires only category, instruction and quote, so Groq answers
+  in JSON mode and Chopify validates every item: missing or invalid fields are
+  named on the item, which becomes "requires clarification" (never confirmed);
+  quotations are never invented; confidence must be 0-1 (missing = 0);
+  invalid platforms are reported; bare text items are kept.
+- Parts hold at most 12 instruction lines; at most 20 items per answer.
+  Incomplete items get one targeted repair request per part. A part whose
+  output stays unusable (including Groq's schema 400) is retried, halved
+  (twice), and finally its lines are listed for review. Access errors (quota,
+  key, other 400s) stop with a readable message and change nothing.
+- Every draft is checked against the schema before it is saved. DOCX line
+  breaks, tabs and tables are read. AI "conflicts" that say there is no
+  conflict no longer block approval.
+
 ### Campaign production (Phases 12-15)
 - Phase 12 - campaign-aware discovery: projects link to a campaign; Story
   mode ranks moments by campaign fit and requirement coverage, with

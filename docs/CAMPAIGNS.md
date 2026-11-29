@@ -38,6 +38,18 @@ projects or clips; unlinking a project keeps all of its files.
 Nothing is invented. A setting the requirements do not state stays at
 Chopify's normal default and is shown as "not specified".
 
+## Brief analysis: how AI output is validated
+
+The AI answers in JSON mode (not Groq's strict mode, which rejects a whole
+answer when one item is incomplete). Chopify validates every requirement:
+unknown categories, invalid type/verification/status values, missing or
+out-of-range confidence, unknown platforms and missing quotations are named on
+the item (`missing`, notes) and the item becomes *requires clarification*.
+Parts are limited to 12 instruction lines; incomplete items get one targeted
+repair request; a part whose answer stays unusable is halved and finally its
+lines are listed as *Unclassified instructions*. Drafts are schema-checked
+before saving; approvals are never replaced by a failed analysis.
+
 ## Phase 12: campaign-aware discovery
 
 Link a video to a campaign on the **Production** tab (add a new file/URL or

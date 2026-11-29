@@ -3213,6 +3213,11 @@ function renderRequirements() {
   if (data.brief_changed.draft && reqState.view === "draft") banner.push("The brief or reference files changed since this draft was analysed. Analyse again to include the changes.");
   if (data.brief_changed.approved && reqState.view === "approved") banner.push("The brief changed after these requirements were approved. Analyse it again and approve the new draft when ready.");
   if (data.approved && data.draft) banner.push("The approved requirements stay in use until you approve the new draft.");
+  const analysis = (reqState.view === "draft" ? data.draft : data.approved)?.analysis;
+  if (analysis?.incomplete_parts?.length)
+    banner.push(`${analysis.incomplete_parts.length} part(s) of ${analysis.incomplete_parts.map((x) => x.source).filter((v, i, a) => a.indexOf(v) === i).join(", ")} could not be analysed by the AI; their lines are listed under "Unclassified instructions" for review. Analyse again later to retry them.`);
+  const incomplete = (reqState.doc?.requirements || []).filter((r) => r.missing?.length).length;
+  if (incomplete) banner.push(`${incomplete} requirement(s) came back with missing fields and are marked "requires clarification" - review them before approving.`);
   if (data.job?.status === "failed") banner.push(`The last analysis failed: ${data.job.error}`);
   else if (data.job?.status === "done" && data.job.message) banner.push(data.job.message);
   $("#req-banner").hidden = !banner.length;
@@ -3332,6 +3337,7 @@ function requirementHTML(r, editable, tax) {
       <span class="req-value">${escapeHTML(valueText(r.value))}</span></summary>`;
   const quote = `<div class="req-quote"><strong>Original quotation</strong> <span class="hint">(${escapeHTML(r.source.name)})</span>
       ${r.quote ? `<blockquote>${escapeHTML(r.quote)}</blockquote>` : ""}${quoteNote}
+      ${r.missing?.length ? `<p class="error">Missing or invalid from the AI: ${escapeHTML(r.missing.join(", "))}</p>` : ""}
       ${r.notes.length ? `<ul class="hint">${r.notes.map((n) => `<li>${escapeHTML(n)}</li>`).join("")}</ul>` : ""}</div>`;
   if (!editable) return `<details class="req-item" data-req="${r.id}">${head}${quote}</details>`;
   const options = (map, current) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${k === current ? "selected" : ""}>${escapeHTML(v)}</option>`).join("");

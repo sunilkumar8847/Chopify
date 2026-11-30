@@ -741,9 +741,33 @@ function formatDuration(seconds) {
     return `${hours}h ${String(minutes).padStart(2, "0")}m`;
   return `${minutes}m ${String(remainder).padStart(2, "0")}s`;
 }
+function visualLine(c) {
+  const v = c && c.visual;
+  const story = (c && c.story) || {};
+  const bits = [];
+  if (Number.isFinite(Number(story.natural_seconds)))
+    bits.push(`story ${formatDuration(story.natural_seconds)} as told`);
+  if (story.flags && story.flags.length) bits.push(`check: ${story.flags.join(", ")}`);
+  if (v && v.status) {
+    const label = {
+      verified: "visually verified",
+      partly: "partly verified",
+      not_seen: "not visually confirmed",
+      unverifiable: "not visually verifiable",
+      unavailable: "no visual check",
+    }[v.status] || v.status;
+    const checks = (v.checks || [])
+      .map((x) => `${x.claim} ${x.status === "seen" ? "seen" : x.status.replace("_", " ")}`)
+      .join(", ");
+    bits.push(`${label}${checks ? ` (${checks})` : ""}`);
+  } else if (c && c.evidence) {
+    bits.push("evidence: transcript" + (c.evidence.audio ? " + audio" : "") + ", no visual check yet");
+  }
+  return bits.length ? `<div class="candidate-visual">${escapeHTML(bits.join(" · "))}</div>` : "";
+}
 function breakdownLine(c) {
   const b = c && c.breakdown;
-  if (!b) return "";
+  if (!b) return visualLine(c);
   const n = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(Number.isInteger(Number(v)) ? 0 : 1) : "–");
   const parts = [
     `quality ${n(b.overall)}`,
@@ -756,7 +780,7 @@ function breakdownLine(c) {
   ];
   if (b.campaign_relevance !== undefined)
     parts.push(`campaign fit ${n(b.campaign_relevance)} (separate; ranking ${n(b.ranking)})`);
-  return `<div class="candidate-breakdown">${escapeHTML(parts.join(" · "))}</div>`;
+  return `<div class="candidate-breakdown">${escapeHTML(parts.join(" · "))}</div>${visualLine(c)}`;
 }
 const DISCOVERY_STATUS = {
   ok: "Discovery complete",
@@ -802,7 +826,10 @@ function renderDiscovery(detail) {
   const signals = [
     "transcript",
     sig.audio ? `audio loudness (${sig.audio_marked_lines} loud lines marked)` : "no audio timeline",
-    sig.visual ? "visual" : "no visual analysis",
+    sig.visual
+      ? `visual check: ${sig.visual_model || "local detector"}${d.visual_check ? ` (${Object.entries(d.visual_check.statuses || {}).map(([k, v]) => `${v} ${k}`).join(", ")}; ${d.visual_check.moved_to_review} moved to review)` : ""}`
+      : `no visual analysis${sig.visual_note ? ` (${sig.visual_note})` : ""}`,
+    d.duration_rule ? `clip length ${d.duration_rule.min_len}–${d.duration_rule.max_len} s (${d.duration_rule.too_short} too short)` : null,
     sig.scene_labels ? `scene labels: ${sig.scene_labels}` : null,
   ].filter(Boolean);
   const shown = new Set((detail.candidates || []).map((c) => `${Number(c.start).toFixed(2)}-${Number(c.end).toFixed(2)}`));
@@ -1019,6 +1046,10 @@ function renderDetail() {
   }
   form.elements.center1.value = options.centers[0];
   form.elements.center2.value = options.centers[1];
+  form.elements.facecam_region.value = options.facecam
+    ? JSON.stringify(options.facecam)
+    : "";
+  syncStreamSettings();
   const brand = options.brand
     ? basename(options.brand).replace(/\.json$/, "")
     : "";
@@ -1324,6 +1355,14 @@ $("#settings-form").addEventListener(
     values.centers = [Number(values.center1), Number(values.center2)];
     delete values.center1;
     delete values.center2;
+    values.split_ratio =
+      values.split_ratio === "" ? null : Number(values.split_ratio);
+    values.gameplay_x =
+      values.gameplay_x === "" ? null : Number(values.gameplay_x);
+    values.facecam = values.facecam_region
+      ? JSON.parse(values.facecam_region)
+      : null;
+    delete values.facecam_region;
     values.llm = values.llm.trim() || null;
     values.search = null;
     values.semantic = null;
@@ -4244,3 +4283,105 @@ productionBusy = function (data) {
   return productionBusyCompliance(data) || data.projects.some((p) => p.clips.some((c) =>
     (c.tracking?.publications || []).some((x) => ["queued", "uploading"].includes(x.state))));
 };
+
+// ---- streamer / gameplay layout settings
+function syncStreamSettings() {
+  const form = $("#settings-form");
+  const box = $("#stream-settings");
+  if (!form || !box) return;
+  box.hidden = form.elements.layout.value !== "stream";
+  const region = form.elements.facecam_region.value;
+  const status = $("#stream-status");
+  if (region && !status.dataset.result)
+    status.textContent = `Facecam marked by hand: ${region}. "Use detection" removes it.`;
+}
+$("#settings-form").elements.layout.addEventListener("change", syncStreamSettings);
+function showFacecamResult(result) {
+  const cam = result.facecam || {};
+  const status = $("#stream-status");
+  status.dataset.result = "1";
+  status.textContent = cam.found
+    ? `Facecam ${cam.method === "manual" ? "marked by hand" : `detected (${cam.method}, confidence ${Math.round((cam.confidence || 0) * 100)}%)`}: x ${cam.region[0]}, y ${cam.region[1]}, w ${cam.region[2]}, h ${cam.region[3]}.`
+    : `Facecam not found: ${cam.reason || "no stable face"}. Press "Mark facecam" and drag a rectangle around the webcam.`;
+  if (result.tracking) status.textContent += ` Gameplay: ${result.tracking}.`;
+}
+$("#facecam-detect").addEventListener(
+  "click",
+  safe(async () => {
+    notice("Looking for the facecam in frames across the video…");
+    const result = await api(`/api/projects/${state.id}/layout-detect`, {}, { timeout: 300000 });
+    showFacecamResult(result);
+    if (result.frame) $("#facecam-frame").src = result.frame;
+  }),
+);
+$("#facecam-clear").addEventListener("click", () => {
+  $("#settings-form").elements.facecam_region.value = "";
+  $("#facecam-box").hidden = true;
+  $("#stream-status").textContent =
+    "Automatic facecam detection will be used. Press Save settings.";
+});
+$("#facecam-mark").addEventListener(
+  "click",
+  safe(async () => {
+    const picker = $("#facecam-picker");
+    picker.hidden = false;
+    if (!$("#facecam-frame").getAttribute("src")) {
+      const result = await api(`/api/projects/${state.id}/layout-frame`, {}, { timeout: 120000 });
+      $("#facecam-frame").src = result.frame;
+    }
+  }),
+);
+(function facecamDrag() {
+  const stage = document.querySelector(".facecam-stage");
+  if (!stage) return;
+  let origin = null;
+  const box = $("#facecam-box");
+  const point = (event) => {
+    const r = stage.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (event.clientX - r.left) / r.width)),
+      y: Math.min(1, Math.max(0, (event.clientY - r.top) / r.height)),
+    };
+  };
+  const draw = (a, b) => {
+    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+    const w = Math.abs(a.x - b.x), h = Math.abs(a.y - b.y);
+    Object.assign(box.style, {
+      left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%`,
+    });
+    box.hidden = false;
+    return { x, y, w, h };
+  };
+  stage.addEventListener("pointerdown", (event) => {
+    origin = point(event);
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      // synthetic or already released pointer: dragging still works
+    }
+  });
+  stage.addEventListener("pointermove", (event) => {
+    if (origin) draw(origin, point(event));
+  });
+  stage.addEventListener("pointerup", (event) => {
+    if (!origin) return;
+    const r = draw(origin, point(event));
+    origin = null;
+    if (r.w < 0.03 || r.h < 0.03) return;
+    const round = (v) => Math.round(v * 10000) / 10000;
+    const region = { x: round(r.x), y: round(r.y), w: round(r.w), h: round(r.h) };
+    $("#settings-form").elements.facecam_region.value = JSON.stringify(region);
+    $("#stream-status").textContent = `Facecam marked: ${JSON.stringify(region)}. Press Save settings to keep it.`;
+  });
+})();
+$("#layout-preview").addEventListener(
+  "click",
+  safe(async () => {
+    notice("Rendering a layout preview with the saved settings…");
+    const result = await api(`/api/projects/${state.id}/layout-preview`, {}, { timeout: 300000 });
+    const img = $("#layout-preview-image");
+    img.src = result.image;
+    img.hidden = false;
+    showFacecamResult(result);
+  }),
+);

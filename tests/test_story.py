@@ -38,8 +38,11 @@ def talk(seconds=900, gap_every=None):
     return words
 
 
-def proposal(first, last, score=8, kind="funny", title="Zero dollars, boys"):
+def proposal(first, last, score=8, kind="funny", title="Zero dollars, boys", related=6):
+    """An AI answer in the prompt-v7 format: the story range plus the wider
+    range of the same story (Chopify only grows a short story inside it)."""
     return {"title": title, "type": kind, "first": first, "last": last, "hook_line": "hook",
+            "related_first": max(0, first - related), "related_last": last + related,
             "why": "setup and payoff", "hook_score": score, "context_score": score,
             "middle_score": score, "payoff_score": score, "coherence_score": score,
             "engagement_score": score}

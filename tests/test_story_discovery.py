@@ -185,12 +185,14 @@ def test_a_story_across_a_chunk_border_is_found_once(tmp_path):
 
 # ------------------------------------------------------- complete boundaries
 
-def test_short_story_gets_lead_in_context_first():
+def test_short_story_grows_with_its_own_build_up_first():
+    """Long-form rule (prompt v7): a story shorter than the minimum grows only
+    inside the related range the judge gave - build-up first."""
     c, why = story.build_checked({**proposal(20, 21), "chunk": [0, 60]}, SENTS, WORDS, [])
     assert why is None
     assert c["story"]["sentences"][0] < 20, "context before the event"
     assert c["duration"] >= 15
-    assert any("lead-in" in n for n in c["boundaries"]["notes"])
+    assert any("same story's build-up" in n for n in c["boundaries"]["notes"])
     assert c["boundaries"]["original"] == [round(SENTS[20]["start"], 2),
                                            round(SENTS[21]["end"], 2)]
 
@@ -218,7 +220,7 @@ def test_too_long_keeps_the_payoff_and_lowers_completeness():
     c, _ = story.build_checked({**proposal(0, 60), "chunk": [0, 60]}, SENTS, WORDS, [])
     assert c["duration"] <= 120 and c["story"]["sentences"][1] == 60
     assert c["breakdown"]["completeness"] == pytest.approx(7.0)     # 8 minus 1 for the cut
-    assert any("start moved" in n for n in c["boundaries"]["notes"])
+    assert any("lead-in/aftermath removed" in n for n in c["boundaries"]["notes"])
 
 
 def test_incomplete_or_too_short_stories_are_rejected_with_reasons():
@@ -268,7 +270,8 @@ def test_select_records_which_signals_were_used(tmp_path):
 
 def test_prompt_asks_for_high_recall_not_none_rather_than_weak():
     assert "return none rather than weak ones" not in story.SYSTEM
-    assert "List up to 6 moments" in story.SYSTEM and "gameplay" in story.SYSTEM
+    assert "List 2 to 5 stories" in story.SYSTEM and "gameplay" in story.SYSTEM
+    assert "NEVER leave a situation out" in story.SYSTEM, "the judge never filters on length or polish"
     assert "rated SEPARATELY" in story.CAMPAIGN_SYSTEM
 
 
@@ -308,7 +311,9 @@ def story_project(tmp_path, monkeypatch, stories, options):
     monkeypatch.setattr(projects.dt, "transcribe", whisper)
     judge = FakeJudge(stories)
     monkeypatch.setattr(story, "available", lambda o: judge)
-    state = projects.create_project(tmp_path / "projects", str(video), options)
+    # 60 s test videos: a minimum the stories can meet (new projects default to 75 s)
+    state = projects.create_project(tmp_path / "projects", str(video),
+                                    {"min_len": 15, **options})
     return projects.project_path(tmp_path / "projects", state["id"]), judge
 
 
@@ -414,7 +419,7 @@ def test_a_verdict_from_an_empty_part_does_not_poison_later_parts(tmp_path):
     later = judge.calls[-1]
     assert "steals a plane" in later, "events from parts with stories are kept as context"
     assert "repetitive commentary" not in later
-    assert "not your opinion of the transcript" in story.SYSTEM
+    assert "never a verdict about the transcript" in story.SYSTEM
 
 
 def test_strong_tier_uses_story_quality_not_campaign_blended_rank(tmp_path):

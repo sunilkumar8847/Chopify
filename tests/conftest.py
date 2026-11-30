@@ -11,6 +11,14 @@ def _no_real_llm(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_model_downloads(monkeypatch):
+    # Tests never download detection models. The visual check of selected
+    # stories (local CPU detectors) is off unless a test turns it on.
+    monkeypatch.setenv("CHOPIFY_NO_MODEL_DOWNLOAD", "1")
+    monkeypatch.setenv("CHOPIFY_VISUAL_CHECK", "0")
+
+
+@pytest.fixture(autouse=True)
 def _software_encoder(monkeypatch):
     # Deterministic encoder in tests (no GPU needed, no probe encode).
     monkeypatch.setenv("CHOPIFY_ENCODER", "x264")

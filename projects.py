@@ -24,6 +24,7 @@ import ingest
 import sections
 import branding
 import subtitles
+import tighten
 import transcription
 from captions import update_transcript
 
@@ -47,6 +48,13 @@ DEFAULT_OPTIONS = {"aspect": "16:9", "style": "default", "tighten": False,
                    "search": None, "semantic": None,
                    "embed_model": "nomic-embed-text", "brand": None,
                    "layout": "single", "centers": [0.25, 0.75], "caption": None,
+                   # Layout "stream": streamer facecam on top (split_ratio of
+                   # the height), gameplay below. facecam: manual region
+                   # {x, y, w, h} (0-1 of the source) or None = detect.
+                   # gameplay_framing: track (follow the subject), wide
+                   # (whole frame) or manual (fixed crop at gameplay_x).
+                   "split_ratio": 0.35, "facecam": None,
+                   "gameplay_framing": "track", "gameplay_x": None,
                    # Phase 4: how vertical/square output is framed.
                    "framing": "auto",
                    # Output policy: generated text is Roman-script Hinglish.
@@ -66,8 +74,11 @@ DEFAULT_OPTIONS = {"aspect": "16:9", "style": "default", "tighten": False,
 # when it works and warns visibly when it falls back to CPU.
 NEW_PROJECT_DEFAULTS = {"profile": "balanced", "subtitles": "auto", "clip_mode": "story",
                         "device": "auto", "whisper_model": None,
-                        # YouTube Shorts: vertical 1080x1920, 15-120 s clips.
-                        "aspect": "9:16", "min_len": 15, "max_len": 120}
+                        # Gaming story clips: vertical 1080x1920, 75-120 s.
+                        "aspect": "9:16", "min_len": 75, "max_len": 120}
+# Options added with the stream layout; left out of render cache keys while a
+# project does not use it, so earlier renders stay valid.
+STREAM_KEYS = ("split_ratio", "facecam", "gameplay_framing", "gameplay_x")
 # Hard limit for vertical Shorts (YouTube allows 180 s; Chopify keeps 120).
 SHORTS_MAX_SECONDS = 120
 
@@ -116,10 +127,39 @@ def validate_options(options):
     result = {**DEFAULT_OPTIONS, **options}
     if result["aspect"] not in render_clips.ASPECTS or result["style"] not in render_clips.CAPTION_STYLES:
         raise ValueError("Unknown aspect ratio or caption style.")
-    if result["layout"] not in {"single", "split"}:
-        raise ValueError("Layout must be single or split.")
+    if result["layout"] not in {"single", "split", "stream"}:
+        raise ValueError("Layout must be single, split or stream.")
     if result["layout"] == "split" and result["aspect"] != "9:16":
         raise ValueError("Podcast split-screen requires aspect 9:16.")
+    if result["layout"] == "stream" and result["aspect"] != "9:16":
+        raise ValueError("The streamer/gameplay layout requires aspect 9:16.")
+    ratio = result["split_ratio"]
+    if ratio is None:
+        ratio = result["split_ratio"] = DEFAULT_OPTIONS["split_ratio"]
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or \
+            not math.isfinite(ratio) or not 0.25 <= ratio <= 0.5:
+        raise ValueError("split_ratio (facecam share of the height) must be 0.25-0.5.")
+    cam = result["facecam"]
+    if cam is not None:
+        if isinstance(cam, (list, tuple)) and len(cam) == 4:
+            cam = dict(zip("xywh", cam))
+        if not isinstance(cam, dict) or set(cam) != set("xywh") or any(
+                isinstance(cam[k], bool) or not isinstance(cam[k], (int, float))
+                or not math.isfinite(cam[k]) for k in "xywh"):
+            raise ValueError("facecam must be {x, y, w, h} between 0 and 1, or null.")
+        if not (0 <= cam["x"] < 1 and 0 <= cam["y"] < 1 and 0.02 <= cam["w"] <= 1
+                and 0.02 <= cam["h"] <= 1 and cam["x"] + cam["w"] <= 1.001
+                and cam["y"] + cam["h"] <= 1.001):
+            raise ValueError("facecam must be {x, y, w, h} between 0 and 1, or null.")
+        result["facecam"] = {k: round(float(cam[k]), 4) for k in "xywh"}
+    if result["gameplay_framing"] is None:
+        result["gameplay_framing"] = DEFAULT_OPTIONS["gameplay_framing"]
+    if result["gameplay_framing"] not in ("track", "wide", "manual"):
+        raise ValueError("gameplay_framing must be track, wide or manual.")
+    gx = result["gameplay_x"]
+    if gx is not None and (isinstance(gx, bool) or not isinstance(gx, (int, float))
+                           or not math.isfinite(gx) or not 0 <= gx <= 1):
+        raise ValueError("gameplay_x must be between 0 and 1, or null.")
     for key in ("min_len", "max_len"):
         if isinstance(result[key], bool) or not isinstance(result[key], int) or not 1 <= result[key] <= 3600:
             raise ValueError(f"{key} must be an integer from 1 to 3600.")
@@ -355,6 +395,27 @@ def ai_defaults(options):
     return out
 
 
+def campaign_lengths(options, limits, chosen=()):
+    """Fit a new campaign project's default clip lengths to the campaign.
+
+    ``limits`` is (min s or None, max s or None) from the campaign's duration
+    requirements. The 75-120 s story defaults cannot satisfy, say, a 10-45 s
+    campaign, so lengths the caller did not choose (``chosen``) are moved
+    inside the campaign's range. Chosen lengths are never changed: a real
+    conflict is still reported at discovery."""
+    low, high = limits
+    result = dict(options)
+    if "max_len" not in chosen and high:
+        result["max_len"] = max(1, min(result["max_len"], int(math.floor(high))))
+    if "min_len" not in chosen:
+        if low:
+            result["min_len"] = max(result["min_len"], int(math.ceil(low)))
+        if result["min_len"] > result["max_len"]:
+            floor = int(math.ceil(low)) if low else 1
+            result["min_len"] = max(floor, min(DEFAULT_OPTIONS["min_len"], result["max_len"]))
+    return result
+
+
 def create_project(root, source, options):
     project_id = uuid.uuid4().hex[:12]
     return init_project(project_path(root, project_id), source, options, project_id)
@@ -473,13 +534,187 @@ def edit_transcript(path, words):
 
 
 def length_problem(segment, options):
-    """Why a clip may not be rendered for these options, or None."""
+    """Why a clip may not be rendered for these options, or None.
+
+    Story projects also enforce their minimum: a story clip shorter than the
+    project's minimum (75 s for gaming story projects) is never exported.
+    Story limits are exact (no tolerance); other projects keep 0.05 s over
+    the hard limit for rounding."""
     hard = boundaries.ceiling(options.get("max_len"), options.get("aspect"))
     length = float(segment["end"]) - float(segment["start"])
-    if length > hard + 0.05:
-        return (f"Clip is {length:.0f}s; the limit for {options.get('aspect')} is "
+    story = options.get("clip_mode") == "story"
+    if length > hard + (1e-6 if story else 0.05):
+        shown = f"{length:.1f}" if story else f"{length:.0f}"
+        return (f"Clip is {shown}s; the limit for {options.get('aspect')} is "
                 f"{hard:.0f}s. Shorten it in the clip editor.")
+    minimum = options.get("min_len")
+    if story and minimum and length < float(minimum) - 1e-6:
+        return (f"Clip is {length:.1f}s; this story project's minimum is {minimum}s. "
+                "Lengthen it in the clip editor or lower the minimum.")
     return None
+
+
+SENTENCE_GAP = 0.6       # a pause this long (s) ends a sentence without punctuation
+END_PAD, START_PAD = 0.2, 0.1
+# Encoding can shorten or lengthen a clip by a frame or two; when the length
+# is chosen freely (silence after the last sentence), aim this far inside it.
+RENDER_MARGIN = 0.15
+
+
+def snap_to_words(segment, words, max_len, min_len=None, duration=None):
+    """Story-clip boundaries on whole words and whole sentences of the exact
+    transcript timing, with the clip between ``min_len`` and ``max_len``.
+
+    - The start moves back to the beginning of the sentence it cuts into.
+    - An end that cuts a word or an unfinished sentence moves forward to where
+      that sentence ends (however far, as long as the clip stays within
+      ``max_len``); if that is too long, back to the end of the previous
+      sentence, if the clip then still reaches ``min_len``.
+    - A clip shorter than ``min_len`` is extended into the silence after its
+      last sentence, then by whole following sentences, up to ``max_len``.
+
+    When no complete-sentence boundary fits both limits the clip is returned
+    with ``boundary_problem`` (the reason) and ``needs_review`` set; it is
+    never cut mid-word or mid-sentence to fit."""
+    start, end = float(segment["start"]), float(segment["end"])
+    ordered = sorted((w for w in words if w.get("start") is not None
+                      and w.get("end") is not None), key=lambda w: float(w["start"]))
+    overlapping = [i for i, w in enumerate(ordered)
+                   if float(w["start"]) < end and float(w["end"]) > start]
+    if not overlapping:
+        return segment
+    lo = float(min_len) if min_len else 0.0
+    hi = float(max_len)
+    total = float(duration) if duration else None
+
+    def w_start(j):
+        return float(ordered[j]["start"])
+
+    def w_end(j):
+        return float(ordered[j]["end"])
+
+    def ends_sentence(j):
+        word = str(ordered[j].get("word", "")).strip()
+        return (word.endswith((".", "!", "?")) or j + 1 >= len(ordered)
+                or w_start(j + 1) - w_end(j) > SENTENCE_GAP)
+
+    def sentence_end(j, merge=True):
+        """Last word of the sentence containing word ``j``; with ``merge`` a
+        sentence that starts inside the end padding is finished too, so the
+        clip does not end on its first word."""
+        while not ends_sentence(j):
+            j += 1
+        while merge and j + 1 < len(ordered) and w_start(j + 1) < w_end(j) + END_PAD:
+            j += 1
+            while not ends_sentence(j):
+                j += 1
+        return j
+
+    def finish(j):
+        """End time finishing word ``j``'s sentence within ``max_len``, or the
+        shortest such end when none fits (the caller reports it)."""
+        merged = end_after(sentence_end(j))
+        if merged - new_start <= hi:
+            return merged
+        return end_after(sentence_end(j, merge=False))
+
+    def sentence_start(j):
+        while j > 0 and not ends_sentence(j - 1):
+            j -= 1
+        return j
+
+    def end_after(j):
+        """Clip end after word ``j``: padded, never into the next word."""
+        t = w_end(j) + END_PAD
+        if j + 1 < len(ordered):
+            t = min(t, max(w_end(j), w_start(j + 1)))
+        return min(t, total) if total else t
+
+    def start_before(j):
+        t = w_start(j) - START_PAD
+        if j > 0:
+            t = max(t, min(w_start(j), w_end(j - 1)))
+        return max(0.0, t)
+
+    def review(reason):
+        return {**segment, "boundary_problem": reason, "needs_review": True}
+
+    first, last = overlapping[0], overlapping[-1]
+    notes = []
+    # -- start: never inside a word, never inside a sentence
+    s0 = sentence_start(first)
+    new_start = start
+    if w_start(first) < start or s0 != first:
+        new_start = start_before(s0)
+        notes.append("start moved to the beginning of its sentence")
+    # -- end: never inside a word, never inside a sentence
+    new_end = end
+    if w_end(last) > end or not ends_sentence(last):
+        forward = finish(last)
+        prev = sentence_start(last) - 1          # last word of the previous sentence
+        back = end_after(prev) if prev >= s0 else None
+        if forward - new_start <= hi:
+            new_end = forward
+            notes.append("end moved forward to where the sentence finishes")
+        elif back is not None and back - new_start >= lo:
+            new_end = back
+            notes.append("end moved back to the previous complete sentence")
+        else:
+            options_text = (f"finishing the last sentence makes it {forward - new_start:.1f} s"
+                            + (f" and ending on the previous sentence makes it "
+                               f"{back - new_start:.1f} s" if back is not None else ""))
+            return review(f"No complete-sentence ending fits {lo:g}-{hi:g} s: "
+                          f"{options_text}.")
+    # -- minimum: silence after the last sentence first, then whole sentences
+    if lo and new_end - new_start < lo:
+        j = max(i for i, w in enumerate(ordered) if w_start(i) < new_end)
+        while True:
+            room = (w_start(j + 1) - 0.05 if j + 1 < len(ordered)
+                    else (total if total else float("inf")))
+            wanted = new_start + min(lo + RENDER_MARGIN, hi)
+            if room >= wanted:
+                new_end = max(new_end, wanted)
+                notes.append("end extended into the pause after the last sentence "
+                             "to reach the minimum")
+                break
+            if j + 1 >= len(ordered):
+                return review(f"Too short: {new_end - new_start:.1f} s of complete "
+                              f"sentences and the video ends there (minimum {lo:g} s).")
+            added = finish(j + 1)
+            if added - new_start > hi:
+                return review(f"Too short: {new_end - new_start:.1f} s of complete "
+                              f"sentences; adding the next sentence makes it "
+                              f"{added - new_start:.1f} s (limit {hi:g} s).")
+            new_end = added
+            j = max(i for i, w in enumerate(ordered) if w_start(i) < new_end)
+            notes.append("next sentence added to reach the minimum")
+            if new_end - new_start >= lo:
+                break
+    if lo and new_end - new_start < lo + RENDER_MARGIN:
+        # a frame of encoding loss must not take it under the minimum: use the
+        # pause after the last word when there is one
+        j = max(i for i, w in enumerate(ordered) if w_start(i) < new_end)
+        room = (w_start(j + 1) - 0.05 if j + 1 < len(ordered)
+                else (total if total else float("inf")))
+        new_end = max(new_end, min(new_start + lo + RENDER_MARGIN, room, new_start + hi))
+    if new_end - new_start > hi:
+        return review(f"{new_end - new_start:.1f} s with whole sentences is over the "
+                      f"{hi:g} s limit.")
+    # round outward (never into a shorter clip), but not past the limit
+    out_start = max(0.0, math.floor(new_start * 100 + 1e-6) / 100)
+    out_end = math.ceil(new_end * 100 - 1e-6) / 100
+    if any(w_end(i) > out_start and w_end(i) <= new_start for i in range(len(ordered))):
+        out_start = math.ceil(new_start * 100 - 1e-6) / 100      # not into the word before
+    if (out_end - out_start > hi or (total and out_end > total)
+            or any(new_end <= w_start(i) < out_end for i in range(len(ordered)))):
+        out_end = math.floor(new_end * 100 + 1e-6) / 100
+    if (out_start, out_end) == (round(start, 2), round(end, 2)):
+        return segment
+    notes = list((segment.get("boundaries") or {}).get("notes") or []) + [
+        "snapped to whole words/sentences in the exact transcript timing"] + notes
+    return {**segment, "start": out_start, "end": out_end,
+            "duration": round(out_end - out_start, 2),
+            "boundaries": {**(segment.get("boundaries") or {}), "notes": notes}}
 
 
 def check_lengths(segments, options):
@@ -863,8 +1098,12 @@ def _run_project(path, action, preview, pick, resume, progress):
                             max_len = min(max_len, high)
                         if min_len > max_len:
                             raise ValueError(
-                                f"The campaign's clip length rules cannot be met: at least "
-                                f"{min_len:g} s and at most {max_len:g} s.")
+                                f"Clip length conflict: clips must last at least {min_len:g} s "
+                                f"(project minimum {options['min_len']:g} s"
+                                f"{f', campaign minimum {low:g} s' if low else ''}), but the "
+                                f"campaign allows at most {max_len:g} s. No clip can satisfy "
+                                "both: change the project minimum or check the campaign's "
+                                "duration requirement.")
                         print(f"Campaign-aware discovery for '{campaign['name']}' "
                               f"({campaign['source']} requirements, "
                               f"{len(campaign['requirements'])} used; clips "
@@ -878,6 +1117,11 @@ def _run_project(path, action, preview, pick, resume, progress):
                                  max_clips=options["max_clips"],
                                  min_score=options["min_score"], progress=story_progress,
                                  campaign=campaign, topic=options["search"] or None)
+                    try:
+                        import visual_check
+                        visual_check.annotate(path, Path(data["video"]))
+                    except Exception as exc:   # never lose a selection over it
+                        print(f"Visual check skipped: {exc}", flush=True)
                     # A selection with unjudged parts (rate limit, network) is
                     # never final: the next Find clips judges the missing parts
                     # (judged parts come from story_cache.json at no cost).
@@ -970,6 +1214,15 @@ def _run_project(path, action, preview, pick, resume, progress):
                     progress=refine_progress)
                 runtime.release()
                 stage("render preview" if preview else "render")
+            if options.get("clip_mode") == "story":
+                # Boundaries were chosen on caption timing; keep whole words and
+                # sentences, inside the story limits, in the timing used for
+                # captions (exact when refined).
+                segments = [snap_to_words(s, data.get("words") or [],
+                                          min(options["max_len"], SHORTS_MAX_SECONDS),
+                                          min_len=options["min_len"],
+                                          duration=data.get("duration"))
+                            for s in segments]
             # Captions and SRT use the Roman Hinglish display transcript;
             # transcript.json keeps Whisper's original words.
             caption_words = hinglish.display_words(
@@ -1015,6 +1268,23 @@ def _run_project(path, action, preview, pick, resume, progress):
                 W, H = None, None
             else:
                 W, H = render_clips.ffprobe_dims(source)
+            stream_args = None
+            if options["layout"] == "stream":
+                stream_args = {"split": options["split_ratio"],
+                               "framing": options["gameplay_framing"],
+                               "gameplay_x": options["gameplay_x"],
+                               "facecam": ([options["facecam"][k] for k in "xywh"]
+                                           if options["facecam"] else None)}
+                if not options["facecam"] and not render_from_sections:
+                    import gamelayout
+                    try:
+                        stream_args["project_facecam"] = gamelayout.project_facecam(
+                            source, float(data.get("duration") or 0), path)
+                    except Exception as exc:
+                        print(f"Facecam detection over the whole video failed ({exc}); "
+                              "each clip is checked on its own.", flush=True)
+            key_options = ({k: v for k, v in options.items() if k not in STREAM_KEYS}
+                           if options["layout"] != "stream" else options)
             loaded_sections = {}
             failed_sections = {}
             render_errors = []
@@ -1022,12 +1292,28 @@ def _run_project(path, action, preview, pick, resume, progress):
             outputs = []
             for i, segment in enumerate(segments, 1):
                 stage(f"{'preview' if preview else 'render'} {i}/{len(segments)}")
-                too_long = length_problem(segment, options)
+                too_long = segment.get("boundary_problem") or length_problem(segment, options)
                 if too_long:              # never export over the hard limit
                     print(f"Clip {segment['id']}: {too_long}", flush=True)
-                    render_errors.append({"clip": segment["id"], "error": too_long})
+                    render_errors.append({"clip": segment["id"], "error": too_long,
+                                          **({"needs_review": True}
+                                             if options.get("clip_mode") == "story" else {})})
                     save_project(path, state)
                     continue
+                story_limits = None
+                clip_tighten = options["tighten"]
+                if options.get("clip_mode") == "story":
+                    story_limits = (float(options["min_len"] or 0),
+                                    float(boundaries.ceiling(options.get("max_len"),
+                                                             options.get("aspect"))))
+                    if clip_tighten:
+                        keeps = tighten.plan_cuts(caption_words, float(segment["start"]),
+                                                  float(segment["end"]))
+                        if sum(b - a for a, b in keeps) < story_limits[0] + RENDER_MARGIN:
+                            # cutting pauses would take the story under its minimum
+                            print(f"Clip {segment['id']}: not tightened; it would drop "
+                                  f"below the {story_limits[0]:g} s minimum.", flush=True)
+                            clip_tighten = False
                 render_source = source
                 source_offset = 0.0
                 section_key = None
@@ -1039,7 +1325,7 @@ def _run_project(path, action, preview, pick, resume, progress):
                         section_source, group["start"], group["end"],
                         sections.SECTION_VERSION])
                 key = digest([segment, data["words"], file_identity(source),
-                              options, brand, logo_identity, preview,
+                              key_options, brand, logo_identity, preview,
                               source_offset, section_key,
                               hinglish.POLICY_VERSION, render_clips.RENDER_VERSION]
                              + ([campaign_key] if campaign_key else []))
@@ -1092,7 +1378,7 @@ def _run_project(path, action, preview, pick, resume, progress):
                             render_source = source
                             key = digest([
                                 segment, data["words"],
-                                file_identity(source), options, brand,
+                                file_identity(source), key_options, brand,
                                 logo_identity, preview, source_offset,
                                 section_key, hinglish.POLICY_VERSION, render_clips.RENDER_VERSION]
                                 + ([campaign_key] if campaign_key else []))
@@ -1107,12 +1393,23 @@ def _run_project(path, action, preview, pick, resume, progress):
                 try:
                     output = render_clips.render({**segment, "id": segment["id"] + "-" + key[:8]}, caption_words, render_source, W, H, path,
                         options["aspect"], out_dir=out, style=options["style"],
-                        do_tighten=options["tighten"], loudnorm=options["loudnorm"], preview=preview,
-                        brand=brand, layout=options["layout"], centers=options["centers"],
+                        do_tighten=clip_tighten, loudnorm=options["loudnorm"], preview=preview,
+                        duration_limits=story_limits,
+                        brand=brand, layout=(options["layout"] if options["layout"] != "stream"
+                                             or options["aspect"] == "9:16" else "single"),
+                        centers=options["centers"],
                         caption=options["caption"], source_offset=source_offset,
                         framing_mode=options["framing"],
+                        stream=(stream_args if options["aspect"] == "9:16" else None),
                         **(campaign_render_args(campaign_plan, render_campaign, segment)
                            if campaign_plan else {}))
+                except render_clips.DurationError as exc:
+                    # the encoded file missed the story limits: nothing exported
+                    print(f"Clip {segment['id']}: {exc}", flush=True)
+                    render_errors.append({"clip": segment["id"], "error": str(exc),
+                                          "needs_review": True})
+                    save_project(path, state)
+                    continue
                 except (Exception, SystemExit) as exc:
                     if not render_from_sections:
                         raise

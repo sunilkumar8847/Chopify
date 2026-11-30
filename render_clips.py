@@ -536,7 +536,7 @@ def add_overlays(path, overlays, tw, th, duration, font, side, caption_margin, f
 
 def build_ass(words, clip_start, clip_end, path, tw, th, font_size, margin_v,
               style_name=DEFAULT_STYLE, brand=None, caption=None, margin_lr=80,
-              max_chars=None):
+              max_chars=None, placement=None):
     st = resolve_caption(style_name, brand, caption)
     color = ass_style_color(st["color"])
     highlight = ass_style_color(st["highlight"])
@@ -549,6 +549,10 @@ def build_ass(words, clip_start, clip_end, path, tw, th, font_size, margin_v,
     outline_px = max(0, round(st["outline"] * th / 1080))
     shadow_px = max(0, round(st["shadow"] * th / 1080))
     alignment = ALIGNMENTS[st["position"]]
+    if placement:
+        # Layout-driven position (stream layout: just below the facecam panel,
+        # so captions never sit on the tracked subject).
+        alignment, margin_v = ALIGNMENTS[placement[0]], int(placement[1])
     if st["background"] == "box":
         border_style = 3
         outline_colour = ass_box_color(st["background_color"], st["background_opacity"])
@@ -832,6 +836,26 @@ def loudnorm_filter(measured):
             f":offset={measured['target_offset']:.2f}:linear=true")
 
 
+class DurationError(ValueError):
+    """The finished clip's measured duration is outside the story limits."""
+
+
+def check_story_duration(check, limits):
+    """Raise DurationError when the measured duration in a verify_output
+    report is outside ``limits`` (min_s, max_s); exact, no tolerance."""
+    if not limits or check.get("duration") is None:
+        return None
+    low, high = limits
+    actual = float(check["duration"])
+    if low and actual < float(low) - 1e-6:
+        raise DurationError(f"Rendered story clip is {actual:.2f}s, under the "
+                            f"{float(low):g}s minimum; not exported, needs review.")
+    if high and actual > float(high) + 1e-6:
+        raise DurationError(f"Rendered story clip is {actual:.2f}s, over the "
+                            f"{float(high):g}s limit; not exported, needs review.")
+    return None
+
+
 def verify_output(path, width, height, duration, expect_audio=True, tolerance=0.35):
     """ffprobe the finished clip; returns {"ok": bool, "problems": [...], ...}."""
     report = {"ok": False, "problems": []}
@@ -919,11 +943,165 @@ def _facecam_graph(src_label, out_label, W, H, tw, th, cam):
             f"[camtop][gamebottom]vstack=inputs=2{out_label}")
 
 
+def _even_px(value):
+    value = int(math.floor(value))
+    return max(2, value - value % 2)
+
+
+def _stream_graph(W, H, tw, th, top_h, lay, cmd_name):
+    """Streamer on top, gameplay below ([base]); see gamelayout.py.
+
+    Top: the facecam region scaled to fit (aspect kept, nothing cropped off)
+    over a blurred copy of itself. During full-screen camera shots the top
+    shows the camera face instead and the gameplay panel a dim blur, so the
+    streamer never appears twice. Bottom: the gameplay with the facecam area
+    covered by a mirrored, blurred patch of the gameplay next to it, then
+    either the subject-tracking crop or the whole frame on a blurred fill,
+    switched per segment."""
+    bottom_h = th - top_h
+    x, y, w, h = lay["facecam"]["region"]
+    rx, ry = _even_px(x * W) if x > 0 else 0, _even_px(y * H) if y > 0 else 0
+    rw, rh = _even_px(min(W - rx, w * W)), _even_px(min(H - ry, h * H))
+    if rx + rw >= W - 0.02 * W:        # within 2 % of the border: reach it
+        rw = W - rx
+    if ry + rh >= H - 0.02 * H:
+        rh = H - ry
+    scale = min(tw / float(rw), top_h / float(rh))
+    fw, fh = min(tw, _even(rw * scale)), min(top_h, _even(rh * scale))
+    bw, bh = _even(tw / 8), _even(top_h / 8)
+    shots = lay.get("camera_shots") or []
+    segments = lay.get("segments") or [(0, 1, "wide")]
+    kinds = {k for _, _, k in segments}
+    outputs = ["camsrc", "gamesrc"] + (["shotsrc", "shotbg"] if shots else [])
+    graph = [f"[0:v]split={len(outputs)}" + "".join(f"[{o}]" for o in outputs)]
+    graph.append(f"[camsrc]crop={rw}:{rh}:{rx}:{ry},split=2[camb][camf]")
+    graph.append(f"[camb]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+                 f"gblur=sigma=4,scale={tw}:{top_h},eq=brightness=-0.12[camblur]")
+    graph.append(f"[camf]scale={fw}:{fh}[camfront]")
+    graph.append(f"[camblur][camfront]overlay=({tw}-w)/2:({top_h}-h)/2[camtop]")
+    # Cover the webcam in the gameplay with a mirrored blur of the gameplay
+    # next to it. The patch is grown by a feather band on the sides inside
+    # the picture: fully opaque over the whole webcam, fading out beyond it,
+    # so neither the streamer nor a hard rectangle shows.
+    m = _even(min(rw, rh) * 0.2)
+    mx = max(0, rx - m) if rx > 0 else 0
+    my = max(0, ry - m) if ry > 0 else 0
+    mx2 = min(W, rx + rw + m) if rx + rw < W else W
+    my2 = min(H, ry + rh + m) if ry + rh < H else H
+    mw, mh = _even_px(mx2 - mx), _even_px(my2 - my)
+    above = my + mh / 2.0 > H / 2.0
+    if above:
+        ph = max(2, min(mh, my))
+        py = my - ph
+    else:
+        ph = max(2, min(mh, H - (my + mh)))
+        py = my + mh
+    ph = _even_px(ph)
+    graph.append("[gamesrc]split=2[gbase][gpatch]")
+    graph.append(f"[gpatch]crop={mw}:{ph}:{mx}:{max(0, min(H - ph, py))},vflip,"
+                 f"scale={_even(mw / 8)}:{_even(mh / 8)},gblur=sigma=3,scale={mw}:{mh},"
+                 f"format=yuva420p[patchc]")
+    strips = []
+    if mx > 0:
+        strips.append(f"drawbox=x=0:y=0:w={m // 2}:h={mh}:color=black:t=fill")
+    if mx + mw < W:
+        strips.append(f"drawbox=x={mw - m // 2}:y=0:w={m // 2}:h={mh}:color=black:t=fill")
+    if my > 0:
+        strips.append(f"drawbox=x=0:y=0:w={mw}:h={m // 2}:color=black:t=fill")
+    if my + mh < H:
+        strips.append(f"drawbox=x=0:y={mh - m // 2}:w={mw}:h={m // 2}:color=black:t=fill")
+    mask = f"color=c=white:s={mw}x{mh}:r=60,format=gray" + "".join("," + x for x in strips)
+    if strips:
+        mask += f",gblur=sigma={max(2, m // 5)}"
+    graph.append(mask + "[patchmask]")
+    graph.append("[patchc][patchmask]alphamerge[patch]")
+    graph.append(f"[gbase][patch]overlay={mx}:{my}:shortest=1[masked]")
+    bars = lay.get("bars") or (0.0, 0.0)
+    top_px, active_h = active_area(H, bars)
+    cw = min(W, _even(active_h * tw / float(bottom_h)))
+    if kinds == {"wide"}:
+        graph.append(_fit_graph("[masked]", "[game]", W, H, tw, bottom_h, 0.5, bars))
+    else:
+        import framing
+        lines = framing.sendcmd_lines(lay.get("path") or [(0.0, 0.5)], cw, W)
+        first = int(lines[0].split()[-1].rstrip(";")) if lines else (W - cw) // 2
+        track = (f"sendcmd=f={cmd_name},crop@track={cw}:{active_h}:{first}:{top_px},"
+                 f"scale={tw}:{bottom_h}")
+        if kinds == {"track"}:
+            graph.append(f"[masked]{track}[game]")
+        else:
+            windows = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b, k in segments
+                               if k == "track")
+            graph.append("[masked]split=2[gtrk][gwid]")
+            graph.append(f"[gtrk]{track}[gtracked]")
+            graph.append(_fit_graph("[gwid]", "[gwide]", W, H, tw, bottom_h, 0.5, bars))
+            graph.append(f"[gwide][gtracked]overlay=0:0:enable='{windows}'[game]")
+        lay["_sendcmd"] = lines
+    hidden = lay.get("facecam_hidden") or []
+    if hidden:
+        # The source shows no webcam here: a dim blur instead of a wrong picture.
+        enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in hidden)
+        graph.append("[camtop]split=2[camvis][camhide]")
+        graph.append(f"[camhide]scale={bw}:{bh},gblur=sigma=6,scale={tw}:{top_h},"
+                     f"eq=brightness=-0.3:saturation=0.5[camdim]")
+        graph.append(f"[camvis][camdim]overlay=0:0:enable='{enable}'[camtopx]")
+        top, bottom = "[camtopx]", "[game]"
+    else:
+        top, bottom = "[camtop]", "[game]"
+    if shots:
+        cx, cy, fw_, fh_ = lay.get("camera_shot_face") or (0.5, 0.5, 0.3, 0.5)
+        sh = min(H, _even(fh_ * H * 1.9))
+        sw = min(W, _even(sh * tw / float(top_h)))
+        sh = min(sh, _even(sw * top_h / float(tw)))
+        sx = max(0, min(W - sw, _even(cx * W - sw / 2)))
+        sy = max(0, min(H - sh, _even(cy * H - sh / 2)))
+        enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in shots)
+        graph.append(f"[shotsrc]crop={sw}:{sh}:{sx}:{sy},scale={tw}:{top_h}[shottop]")
+        graph.append(f"[shotbg]scale={_even(tw / 8)}:{_even(bottom_h / 8)},gblur=sigma=6,"
+                     f"scale={tw}:{bottom_h},eq=brightness=-0.25:saturation=0.6[shotbottom]")
+        graph.append(f"{top}[shottop]overlay=0:0:enable='{enable}'[topfinal]")
+        graph.append(f"[game][shotbottom]overlay=0:0:enable='{enable}'[gamefinal]")
+        top, bottom = "[topfinal]", "[gamefinal]"
+    graph.append(f"{top}{bottom}vstack=inputs=2[base]")
+    return ";".join(graph)
+
+
+def decode_check(path, timeout=900):
+    """Decode every frame of a finished clip; [] or a list of problems."""
+    try:
+        result = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path),
+                                 "-f", "null", "-"], capture_output=True, text=True,
+                                timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"full decode failed to run: {exc}"]
+    errors = [line for line in (result.stderr or "").splitlines() if line.strip()]
+    if result.returncode != 0:
+        return [f"full decode failed: {' '.join(errors[-3:])[:300]}"]
+    return [f"decode errors: {' '.join(errors[:3])[:300]}"] if errors else []
+
+
+def unused_name(path):
+    """``path`` or, when a clip of that name exists, ``name-2``, ``name-3``...
+    Earlier renders are never overwritten."""
+    path = Path(path)
+    if not path.exists():
+        return path
+    tail = ".preview.mp4" if path.name.endswith(".preview.mp4") else path.suffix
+    stem = path.name[:-len(tail)]
+    n = 2
+    while (path.parent / f"{stem}-{n}{tail}").exists():
+        n += 1
+    return path.parent / f"{stem}-{n}{tail}"
+
+
 def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAULT_STYLE,
            do_tighten=False, loudnorm=False, preview=False, brand=None,
            layout="single", centers=(0.25, 0.75), caption=None,
            source_offset=0.0, framing_mode="auto", logo=None, overlays=None, size=None,
-           extra_meta=None):
+           extra_meta=None, stream=None, duration_limits=None):
+    """Render one clip. ``duration_limits`` (min_s, max_s): the finished
+    file's own measured duration must lie inside them (story projects),
+    otherwise nothing is exported and DurationError is raised."""
     import framing
     import hinglish
     from captions import write_srt
@@ -942,7 +1120,8 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     if (aspect == "9:16" and style == DEFAULT_STYLE and not brand and not caption):
         style = SHORTS_STYLE            # animated, safe-area captions for Shorts
     resolved = resolve_caption(style, brand, caption)
-    if layout not in {"single", "split"} or (layout == "split" and aspect != "9:16"):
+    if layout not in {"single", "split", "stream"} or (
+            layout in ("split", "stream") and aspect != "9:16"):
         raise ValueError("Split-screen requires vertical 9:16 output.")
     if len(centers) != 2 or any(not math.isfinite(v) or not 0 <= v <= 1 for v in centers):
         raise ValueError("Speaker centers must be between 0 and 1.")
@@ -995,7 +1174,38 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     # ---- framing: decide how the picture fills the output frame
     plan = {"mode": "full", "stats": {}}
     reframe = cw < W * 0.95
-    if layout == "split":
+    stream_info = None
+    stream_lay = None
+    top_h = None
+    if layout == "stream":
+        import gamelayout
+        stream = dict(stream or {})
+        split = float(stream.get("split") or gamelayout.SPLIT_DEFAULT)
+        top_h = _even(th * split)
+        stream_lay = gamelayout.analyze_clip(
+            render_src, local_start, dur, framing=stream.get("framing") or "track",
+            facecam_manual=stream.get("facecam"), manual_x=stream.get("gameplay_x"),
+            panel=(tw, th - top_h), project_facecam=stream.get("project_facecam"),
+            size=(W, H))
+        stream_info = {"applied": bool(stream_lay["facecam"].get("found")),
+                       "split": [round(split, 3), round(1 - split, 3)],
+                       "panels": {"top": [tw, top_h], "bottom": [tw, th - top_h]},
+                       **{k: stream_lay.get(k) for k in (
+                           "facecam", "status", "subject", "segments", "camera_shots",
+                           "facecam_hidden",
+                           "crop_w", "framing", "samples", "detector", "face_detector",
+                           "version")}}
+        if stream_lay["facecam"].get("found"):
+            plan = {"mode": "stream", "stats": {}}
+        else:
+            stream_info["reason"] = ("Streamer layout not applied: the facecam was not found ("
+                                     + str(stream_lay["facecam"].get("reason") or "unknown")
+                                     + "). Mark the facecam region in Studio.")
+            print("  " + stream_info["reason"], flush=True)
+            layout = "single"
+    if layout == "stream":
+        pass
+    elif layout == "split":
         plan = {"mode": "split", "centers": tuple(centers), "stats": {"manual": True}}
     elif reframe:
         if framing_mode in ("center", "fit"):
@@ -1015,9 +1225,12 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     # ---- captions: one consistent position inside the safe area
     margin_v, side = caption_geometry(aspect, tw, th, resolved["position"], margin_v)
     max_chars = line_chars(aspect, tw, side, resolved, font_size, th)
+    placement = None
+    if mode == "stream":
+        placement = ("top", top_h + round(0.015 * th))
     build_ass(cap_words, start, start + dur, out_dir / ass_name,
               tw, th, font_size, margin_v, style, brand, caption, margin_lr=side,
-              max_chars=max_chars)
+              max_chars=max_chars, placement=placement)
     logo_area = None
     if logo:
         image_w, image_h = read_image_size(logo["path"])
@@ -1027,7 +1240,13 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
                           margin_v, font_size, logo_area)
 
     # ---- picture graph -> [base]
-    if mode == "split":
+    if mode == "stream":
+        graph = _stream_graph(W, H, tw, th, top_h, stream_lay, cmd_name)
+        if stream_lay.get("_sendcmd"):
+            (out_dir / cmd_name).write_text("\n".join(stream_lay.pop("_sendcmd")) + "\n",
+                                            encoding="utf-8")
+        label = "streamer on top, gameplay below"
+    elif mode == "split":
         # Keep every YUV420 panel even-sized. Older libass/ffmpeg builds can
         # crash on odd-height intermediate frames (854px drafts / 2 = 427).
         panel_h = (th // 4) * 2
@@ -1076,7 +1295,7 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     # verified: a render interrupted by a crash or a kill never leaves a
     # broken file that looks like a finished clip ("_" files are not final
     # clips for storage, uploads or Studio).
-    final_out = out
+    final_out = unused_name(out)
     out = out_dir / ("_partial-" + final_out.name)
     try:
         out.unlink()
@@ -1160,13 +1379,27 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     if has_audio is None:
         has_audio = probe_media(render_src)["has_audio"]
     check = verify_output(out, tw, th, dur, expect_audio=has_audio)
-    if check["ok"] is False:
+    if check["ok"] is not False and not preview:
+        decode = decode_check(out)
+        check["decoded"] = not decode
+        if decode:
+            check["problems"] = check.get("problems", []) + decode
+            check["ok"] = False
+    length_error = None
+    if check["ok"] is not False:
+        try:
+            check_story_duration(check, duration_limits)
+        except DurationError as exc:
+            length_error = str(exc)
+    if check["ok"] is False or length_error:
         for leftover in (out, out.with_suffix(".srt")):
             try:
                 leftover.unlink()
             except OSError:
                 pass
-        raise ValueError(f"Rendered clip failed its check: {'; '.join(check['problems'])}")
+        if check["ok"] is False:
+            raise ValueError(f"Rendered clip failed its check: {'; '.join(check['problems'])}")
+        raise DurationError(length_error)
     os.replace(out, final_out)
     partial_srt = out.with_suffix(".srt")
     if partial_srt.exists():
@@ -1184,6 +1417,7 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
                     "-frames:v", "1", "-q:v", "2", str(poster)],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     render_info = {
+        "stream": stream_info,
         "framing": {"mode": mode, "label": label,
                     "face_shots": plan.get("segments") or None,
                     **(plan.get("stats") or {})},
@@ -1273,6 +1507,41 @@ def main():
         print("  ", s, flush=True)
     if failed:
         raise SystemExit(1)
+
+
+def stream_still(source, t, W, H, stream, out_png, window=4.0):
+    """One composed frame of the streamer/gameplay layout at source time ``t``
+    (for the Studio preview). Returns the layout analysis of the window."""
+    import gamelayout
+    stream = dict(stream or {})
+    tw, th = ASPECTS["9:16"][:2]
+    split = float(stream.get("split") or gamelayout.SPLIT_DEFAULT)
+    top_h = _even(th * split)
+    start = max(0.0, float(t) - window / 2)
+    lay = gamelayout.analyze_clip(source, start, window, framing=stream.get("framing") or "track",
+                                  facecam_manual=stream.get("facecam"),
+                                  manual_x=stream.get("gameplay_x"), panel=(tw, th - top_h),
+                                  project_facecam=stream.get("project_facecam"), size=(W, H))
+    if not lay["facecam"].get("found"):
+        return lay
+    out_png = Path(out_png)
+    cmd_name = "_still-crop.cmd"
+    graph = _stream_graph(W, H, tw, th, top_h, lay, cmd_name)
+    lines = lay.pop("_sendcmd", None)
+    if lines:
+        (out_png.parent / cmd_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-ss", f"{start:.3f}",
+                        "-i", str(source), "-t", f"{window:.3f}", "-filter_complex",
+                        graph + ";[base]setsar=1[v]", "-map", "[v]",
+                        "-ss", f"{float(t) - start:.3f}", "-frames:v", "1", out_png.name],
+                       check=True, cwd=str(out_png.parent), capture_output=True)
+    finally:
+        try:
+            (out_png.parent / cmd_name).unlink()
+        except OSError:
+            pass
+    return lay
 
 
 if __name__ == "__main__":

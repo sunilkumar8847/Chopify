@@ -305,7 +305,7 @@ class TestProjectCaption:
         source.write_bytes(b"video")
         state = projects.create_project(
             tmp_path / "projects", str(source),
-            {"caption": {"words_per_cue": 2}})
+            {"caption": {"words_per_cue": 2}, "min_len": 1})
         path = projects.project_path(tmp_path / "projects", state["id"])
         projects.atomic_json(path / "transcript.json",
                              {"video": str(source), "duration": 20,

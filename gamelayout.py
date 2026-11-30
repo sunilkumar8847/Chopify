@@ -1,0 +1,810 @@
+"""Streamer / gameplay split screen for gaming clips (layout "stream").
+
+Output (vertical 1080x1920): the streamer's facecam in the top panel (35 % by
+default), the gameplay in the bottom panel (65 %). The positions never swap.
+
+Everything here is measured, never assumed:
+
+* Sampling - one low-resolution pass over the clip (5 frames per second,
+  640 px wide) runs the YuNet face detector and the NanoDet object detector
+  (vision.py) on every sampled frame and measures scene cuts and letterbox
+  bars.
+* Facecam - the webcam is the small face that stays at the same place
+  (outside the middle of the frame) in most sampled frames. Its region is the
+  detected "person" box around that face (cut-out webcams have no rectangle),
+  else a box grown from the face; a rectangular webcam border is snapped to
+  when one is visible in the median frame. A manual region (project setting)
+  always wins. The region is fixed for the whole clip: no flicker. Frames
+  where the editor cut to a full-screen camera shot (a large face) are
+  recorded as camera shots.
+* Tracking - detections of people and vehicles outside the facecam become
+  tracks (IoU / distance association with constant-velocity prediction, the
+  SORT idea without a Kalman filter). One primary subject is chosen: central,
+  large, confident, and sticky - another track must be clearly better for a
+  second to take over; a person entering a vehicle hands over to the vehicle.
+  A lost subject is predicted for up to a second, can be reacquired (same
+  track) for two seconds, and otherwise the panel widens to the whole frame.
+* Crop - a fixed zoom (full source height, the gameplay panel's aspect) that
+  moves horizontally: it leads the subject in its direction of travel, keeps
+  safe margins (the subject box never touches the crop edge), eases and is
+  speed limited, and snaps on scene cuts. When the subject is unknown, too
+  big for the crop, or the tracking is uncertain, that stretch uses the wide
+  (whole frame on blurred fill) view instead - never a tight guess.
+
+Labels are the detector's classes ("car", "person"...). Nothing here claims a
+detection is "the player": the primary subject is described as the tracked
+subject. COCO has no helicopter class; see vision.py.
+
+Coordinates are normalized (0..1 of the source width/height) so the planning
+is pure and testable without video.
+"""
+import math
+import os
+import subprocess
+from pathlib import Path
+
+VERSION = 1
+SAMPLE_FPS = 5
+DET_W = 640
+SPLIT_DEFAULT = 0.35
+SPLIT_RANGE = (0.25, 0.5)
+FRAMING = ("track", "wide", "manual")
+
+CAM_FACE_MAX_W = 0.16       # a webcam face is small ...
+CAM_SHOT_FACE_W = 0.18      # ... a face this wide is a full-screen camera shot
+CAM_MIN_SHARE = 0.35        # the webcam face is at its place in this share of frames
+CAM_CLUSTER = 0.05          # same place = within this distance
+CAM_CENTER_BOX = (0.3, 0.7)  # a "webcam" in the middle of the frame is not one
+CAM_EDGE_SNAP = 0.06        # a region this close to the frame edge reaches it
+
+MIN_BOX_W = 0.03            # smaller detections are ignored as subjects
+MAX_BOX_W = 0.85            # wider ones are the camera shot or a false hit
+MATCH_IOU = 0.15
+MATCH_DIST = 0.08
+PREDICT_MAX = 1.0           # seconds a lost subject keeps being predicted
+REACQUIRE_MAX = 2.0         # seconds it can come back as the same subject
+SWITCH_RATIO = 1.8          # another subject must score this much higher ...
+SWITCH_HOLD = 1.0           # ... for this long to take over
+LEAD_SECONDS = 0.4          # look ahead in the direction of travel
+LEAD_MAX = 0.15             # of the crop width
+SAFE_MARGIN = 0.08          # of the crop width, between subject and crop edge
+DEADZONE = 0.10             # of the crop width
+EASE = 0.35
+MAX_SPEED = 1.2             # crop widths per second
+MIN_TRACK_RUN = 3.0         # shorter tracked stretches use the wide view
+MAX_GAP_HOLD = 1.6          # shorter uncertain gaps keep the tracked view
+MAX_BIG_HOLD = 0.6          # a subject too big for this long is detection jitter
+MIN_CAMSHOT = 0.6
+
+
+# --------------------------------------------------------------- sampling
+
+def probe_size(source):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                          str(source)], capture_output=True, text=True, check=True).stdout
+    w, h = out.strip().splitlines()[0].split(",")[:2]
+    return int(w), int(h)
+
+
+def _even(v):
+    v = int(round(v))
+    return max(2, v - v % 2)
+
+
+def read_frames(source, start, duration, fps=SAMPLE_FPS, width=DET_W, size=None):
+    """Yield (t, bgr frame) sampled from [start, start + duration)."""
+    import numpy as np
+    W, H = size or probe_size(source)
+    w, h = _even(width), _even(width * H / float(W))
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{start:.3f}", "-i", str(source),
+           "-t", f"{duration:.3f}", "-vf", f"fps={fps},scale={w}:{h}", "-an",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    frame_bytes = w * h * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        index = 0
+        while True:
+            data = proc.stdout.read(frame_bytes)
+            if len(data) < frame_bytes:
+                break
+            yield index / float(fps), np.frombuffer(data, np.uint8).reshape(h, w, 3)
+            index += 1
+    finally:
+        proc.stdout.close()
+        proc.kill()
+        proc.wait()
+
+
+def face_detector():
+    """("yunet"|"haar", detector) - the same face model framing.py uses."""
+    import framing
+    return framing.make_detector()
+
+
+def faces_in(kind, detector, frame):
+    import cv2
+    h, w = frame.shape[:2]
+    found = []
+    if kind == "yunet":
+        detector.setInputSize((w, h))
+        _, raw = detector.detect(frame)
+        for row in (raw if raw is not None else []):
+            found.append((float((row[0] + row[2] / 2) / w), float((row[1] + row[3] / 2) / h),
+                          float(row[2] / w), float(row[3] / h), float(row[14])))
+    else:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for x, y, fw, fh in detector.detectMultiScale(gray, 1.1, 5, minSize=(24, 24)):
+            found.append((float((x + fw / 2) / w), float((y + fh / 2) / h),
+                          float(fw / w), float(fh / h), 1.0))
+    return [f for f in found if f[2] >= 0.02]
+
+
+def sample(source, start, duration, fps=SAMPLE_FPS, detector=None, faces=None,
+           keep_gray=40, size=None):
+    """Detections for one clip: {"times", "faces", "objects", "cuts", "bars",
+    "gray" (a few small grayscale frames for the median), "detector"}."""
+    import cv2
+    import framing
+    face_kind, face_det = faces or face_detector()
+    times, all_faces, objects, cuts, bars, gray = [], [], [], [], [], []
+    previous = None
+    for t, frame in read_frames(source, start, duration, fps, size=size):
+        times.append(round(t, 3))
+        all_faces.append(faces_in(face_kind, face_det, frame))
+        objects.append(detector.detect(frame) if detector is not None else [])
+        hist = cv2.calcHist([cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)], [0, 1], None,
+                            [16, 8], [0, 180, 0, 256])
+        hist = cv2.normalize(hist, hist).flatten()
+        cuts.append(0.0 if previous is None else
+                    float(cv2.compareHist(previous, hist, cv2.HISTCMP_BHATTACHARYYA)))
+        previous = hist
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        bars.append(framing.black_bars(g))
+        gray.append(cv2.resize(g, (320, max(2, int(320 * g.shape[0] / g.shape[1])))))
+    if keep_gray and len(gray) > keep_gray:
+        step = len(gray) / float(keep_gray)
+        gray = [gray[int(i * step)] for i in range(keep_gray)]
+    return {"times": times, "faces": all_faces, "objects": objects, "cuts": cuts,
+            "bars": bars, "gray": gray, "fps": fps,
+            "detector": getattr(detector, "name", None) if detector else None,
+            "face_detector": face_kind}
+
+
+# --------------------------------------------------------------- facecam
+
+def _median(values):
+    values = sorted(values)
+    if not values:
+        return None
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2.0
+
+
+def _inside(point, box, pad=0.0):
+    x, y = point
+    return box[0] - pad <= x <= box[2] + pad and box[1] - pad <= y <= box[3] + pad
+
+
+def _intersection(a, b):
+    return (max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+            * max(0.0, min(a[3], b[3]) - max(a[1], b[1])))
+
+
+def _iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def region_box(region):
+    x, y, w, h = region
+    return (x, y, x + w, y + h)
+
+
+def clamp_region(region):
+    x, y, w, h = (float(v) for v in region)
+    x, y = min(max(x, 0.0), 0.98), min(max(y, 0.0), 0.98)
+    w, h = min(max(w, 0.02), 1.0 - x), min(max(h, 0.02), 1.0 - y)
+    return (round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+
+
+def _cluster_faces(times, faces):
+    """Clusters of small faces at a fixed place: [(share, cx, cy, members)]."""
+    clusters = []
+    for i, found in enumerate(faces):
+        for f in found:
+            if f[2] > CAM_FACE_MAX_W:
+                continue
+            for c in clusters:
+                if abs(f[0] - c["x"]) <= CAM_CLUSTER and abs(f[1] - c["y"]) <= CAM_CLUSTER:
+                    if c["frames"] and c["frames"][-1] == i:
+                        break
+                    c["members"].append((i, f))
+                    c["frames"].append(i)
+                    n = len(c["members"])
+                    c["x"] += (f[0] - c["x"]) / n
+                    c["y"] += (f[1] - c["y"]) / n
+                    break
+            else:
+                clusters.append({"x": f[0], "y": f[1], "members": [(i, f)], "frames": [i]})
+    total = max(1, len(times))
+    return sorted(((len(c["frames"]) / total, c["x"], c["y"], c["members"])
+                   for c in clusters), key=lambda c: -c[0])
+
+
+def snap_rectangle(gray_frames, region, search=0.06, strength=3.0):
+    """Snap region edges to a webcam border visible in the median frame.
+
+    A bordered webcam keeps its frame while the gameplay around it changes,
+    so in the median of many frames its edges are strong straight lines.
+    Returns (region, snapped_edges)."""
+    if not gray_frames:
+        return region, []
+    import numpy as np
+    import cv2
+    stack = np.stack([g.astype(np.float32) for g in gray_frames if g.shape == gray_frames[0].shape])
+    med = np.median(stack, axis=0)
+    gx = np.abs(cv2.Sobel(med, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(med, cv2.CV_32F, 0, 1, ksize=3))
+    h, w = med.shape
+    x1, y1, x2, y2 = region_box(region)
+    rows = slice(int(y1 * h), max(int(y1 * h) + 1, int(y2 * h)))
+    cols = slice(int(x1 * w), max(int(x1 * w) + 1, int(x2 * w)))
+    col_profile = gx[rows, :].mean(axis=0)
+    row_profile = gy[:, cols].mean(axis=1)
+    snapped, edges = [x1, y1, x2, y2], []
+    for k, (profile, value, size) in enumerate(((col_profile, x1, w), (row_profile, y1, h),
+                                                (col_profile, x2, w), (row_profile, y2, h))):
+        lo, hi = int(max(0, (value - search) * size)), int(min(size - 1, (value + search) * size))
+        if hi - lo < 3 or value <= 0.005 or value >= 0.995:
+            continue
+        window = profile[lo:hi + 1]
+        peak = int(np.argmax(window))
+        if window[peak] >= strength * max(1e-6, float(np.median(profile))):
+            snapped[k] = (lo + peak) / float(size)
+            edges.append("left top right bottom".split()[k])
+    x1, y1, x2, y2 = snapped
+    if x2 - x1 < 0.03 or y2 - y1 < 0.03:
+        return region, []
+    return (x1, y1, x2 - x1, y2 - y1), edges
+
+
+def find_facecam(samples, manual=None):
+    """The webcam region for a clip (normalized x, y, w, h), or a "not found"
+    result with the reason. Manual regions always win."""
+    times = samples.get("times") or []
+    if manual:
+        region = clamp_region(manual)
+        return {"found": True, "region": region, "method": "manual", "confidence": 1.0,
+                "share": None, "face": None}
+    clusters = _cluster_faces(times, samples.get("faces") or [])
+    lo, hi = CAM_CENTER_BOX
+    for share, cx, cy, members in clusters:
+        if share < CAM_MIN_SHARE:
+            break
+        if lo < cx < hi and lo < cy < hi:
+            continue                        # a face in the middle is a game character
+        fw = _median([f[2] for _, f in members])
+        fh = _median([f[3] for _, f in members])
+        spread = max(_median([abs(f[0] - cx) for _, f in members]),
+                     _median([abs(f[1] - cy) for _, f in members]))
+        # The person box around the face (a cut-out webcam has no rectangle).
+        boxes = []
+        objects = samples.get("objects") or []
+        for i, f in members:
+            people = [o["box"] for o in (objects[i] if i < len(objects) else [])
+                      if o["cls"] == "person" and _inside((f[0], f[1]), o["box"])
+                      and o["box"][2] - o["box"][0] < 0.6]
+            if people:
+                boxes.append(max(people, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])))
+        face_box = (cx - fw / 2, cy - fh / 2, cx + fw / 2, cy + fh / 2)
+        if len(boxes) >= max(3, 0.3 * len(members)):
+            x1 = _median([b[0] for b in boxes])
+            y1 = _median([b[1] for b in boxes])
+            x2 = _median([b[2] for b in boxes])
+            y2 = _median([b[3] for b in boxes])
+            method = "face + person box"
+        else:
+            x1, x2 = cx - 1.7 * fw, cx + 1.7 * fw
+            y1, y2 = cy - 1.5 * fh, cy + 2.6 * fh
+            method = "face"
+        # Always keep the whole face with headroom.
+        x1 = min(x1, face_box[0] - 0.5 * fw)
+        x2 = max(x2, face_box[2] + 0.5 * fw)
+        y1 = min(y1, face_box[1] - 0.6 * fh)
+        y2 = max(y2, face_box[3] + 0.3 * fh)
+        # A webcam near the frame edge is anchored to it.
+        x1 = 0.0 if x1 < CAM_EDGE_SNAP else x1
+        y1 = 0.0 if y1 < CAM_EDGE_SNAP else y1
+        x2 = 1.0 if x2 > 1 - CAM_EDGE_SNAP else x2
+        y2 = 1.0 if y2 > 1 - CAM_EDGE_SNAP else y2
+        region = clamp_region((x1, y1, x2 - x1, y2 - y1))
+        region, edges = snap_rectangle(samples.get("gray") or [], region)
+        if edges:
+            method += " + border"
+        region = clamp_region(region)
+        confidence = round(min(1.0, share / 0.7) * max(0.0, 1.0 - spread / CAM_CLUSTER), 3)
+        return {"found": True, "region": region, "method": method, "confidence": confidence,
+                "share": round(share, 3), "face": tuple(round(v, 4) for v in (cx, cy, fw, fh)),
+                "spread": round(spread, 4)}
+    best = clusters[0][0] if clusters else 0.0
+    return {"found": False, "region": None, "method": None, "confidence": 0.0,
+            "share": round(best, 3),
+            "reason": ("no face was detected in the sampled frames" if not clusters else
+                       f"no face stays at one place outside the middle of the frame "
+                       f"(best {best:.0%} of frames, needs {CAM_MIN_SHARE:.0%})")}
+
+
+MIN_HIDDEN = 1.0           # seconds without the webcam before the top panel dims
+
+
+def hidden_facecam(samples, facecam, shots=()):
+    """[(start, end)] where the source shows no webcam at its place (editor
+    transitions, full-screen gameplay): neither a face nor a detected person
+    inside the region for at least MIN_HIDDEN seconds. Camera shots are not
+    counted (they have their own treatment)."""
+    if not facecam or not facecam.get("region"):
+        return []
+    times = samples.get("times") or []
+    faces = samples.get("faces") or []
+    objects = samples.get("objects") or []
+    step = 1.0 / float(samples.get("fps") or SAMPLE_FPS)
+    box = region_box(facecam["region"])
+    seen = []
+    for i, t in enumerate(times):
+        face = any(_inside((f[0], f[1]), box) for f in (faces[i] if i < len(faces) else []))
+        person = any(o["cls"] == "person" and _inside(((o["box"][0] + o["box"][2]) / 2,
+                                                        (o["box"][1] + o["box"][3]) / 2), box)
+                     for o in (objects[i] if i < len(objects) else []))
+        in_shot = any(a <= t < b for a, b in shots)
+        seen.append(face or person or in_shot)
+    out, start = [], None
+    for t, ok in zip(times + [None], seen + [True]):
+        if not ok and start is None:
+            start = t
+        elif ok and start is not None:
+            end = t if t is not None else times[-1] + step
+            if end - start >= MIN_HIDDEN:
+                out.append((round(start, 3), round(end, 3)))
+            start = None
+    return out
+
+
+def camera_shots(samples, facecam):
+    """[(start, end, (cx, cy, w, h))] where the video cut to a full-screen camera."""
+    times = samples.get("times") or []
+    faces = samples.get("faces") or []
+    step = 1.0 / float(samples.get("fps") or SAMPLE_FPS)
+    cam = region_box(facecam["region"]) if facecam and facecam.get("region") else None
+    hits = []
+    for t, found in zip(times, faces):
+        big = [f for f in found if f[2] >= CAM_SHOT_FACE_W]
+        small_at_cam = cam and any(_inside((f[0], f[1]), cam) and f[2] < CAM_SHOT_FACE_W
+                                   for f in found)
+        hits.append(max(big, key=lambda f: f[2]) if big and not small_at_cam else None)
+    shots, run = [], []
+    for t, hit in zip(times, hits):
+        if hit:
+            run.append((t, hit))
+            continue
+        if run and run[-1][0] - run[0][0] + step >= MIN_CAMSHOT:
+            shots.append(run)
+        run = []
+    if run and run[-1][0] - run[0][0] + step >= MIN_CAMSHOT:
+        shots.append(run)
+    out = []
+    for run in shots:
+        face = tuple(_median([h[k] for _, h in run]) for k in range(4))
+        out.append((round(run[0][0], 3), round(run[-1][0] + step, 3), face))
+    return out
+
+
+# --------------------------------------------------------------- tracking
+
+def family(cls):
+    return "person" if cls == "person" else "vehicle"
+
+
+def subject_score(det):
+    x1, y1, x2, y2 = det["box"]
+    cx, cy, w, h = (x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1
+    central = math.exp(-((cx - 0.5) / 0.22) ** 2) * math.exp(-((cy - 0.6) / 0.3) ** 2)
+    size = min(1.0, math.sqrt(max(0.0, w * h)) / 0.25)
+    bonus = 1.2 if family(det["cls"]) == "vehicle" else 1.0
+    return det["conf"] * (0.3 + 0.7 * central) * (0.4 + 0.6 * size) * bonus
+
+
+def candidates_in(objects, cam_box):
+    """Subject detections: big enough, not the webcam, not the whole frame."""
+    out = []
+    for o in objects or []:
+        x1, y1, x2, y2 = o["box"]
+        w = x2 - x1
+        if w < MIN_BOX_W or w > MAX_BOX_W:
+            continue
+        if cam_box and (_inside(((x1 + x2) / 2, (y1 + y2) / 2), cam_box, 0.02)
+                        or _iou(o["box"], cam_box) > 0.3):
+            continue
+        out.append(o)
+    return out
+
+
+def track_subject(samples, cam_region=None):
+    """Per sampled frame: {"t", "box", "state", "track", "cls"}.
+
+    state: "observed" (detected), "predicted" (briefly lost, extrapolated),
+    "lost" (no reliable position) or "none" (no subject at all)."""
+    times = samples.get("times") or []
+    objects = samples.get("objects") or []
+    cuts = samples.get("cuts") or [0.0] * len(times)
+    cam_box = region_box(cam_region) if cam_region else None
+    tracks, next_id = {}, 1
+    primary, challenger, challenger_since = None, None, None
+    out = []
+    import framing
+    for i, t in enumerate(times):
+        if cuts[i] >= framing.CUT_THRESHOLD and i > 0:
+            tracks, primary, challenger = {}, None, None       # new shot: start over
+        dets = candidates_in(objects[i] if i < len(objects) else [], cam_box)
+        # predict every live track to this time
+        for tr in tracks.values():
+            dt = t - tr["t"]
+            vx, vy = tr["v"]
+            b = tr["box"]
+            tr["pred"] = (b[0] + vx * dt, b[1] + vy * dt, b[2] + vx * dt, b[3] + vy * dt)
+        pairs = []
+        for di, d in enumerate(dets):
+            for tid, tr in tracks.items():
+                if family(d["cls"]) != tr["family"]:
+                    continue
+                iou = _iou(d["box"], tr["pred"])
+                dc = math.hypot((d["box"][0] + d["box"][2] - tr["pred"][0] - tr["pred"][2]) / 2,
+                                (d["box"][1] + d["box"][3] - tr["pred"][1] - tr["pred"][3]) / 2)
+                if iou >= MATCH_IOU or dc <= MATCH_DIST:
+                    pairs.append((iou - dc, di, tid))
+        used_d, used_t = set(), set()
+        for _, di, tid in sorted(pairs, reverse=True):
+            if di in used_d or tid in used_t:
+                continue
+            used_d.add(di)
+            used_t.add(tid)
+            tr, d = tracks[tid], dets[di]
+            dt = max(1e-3, t - tr["t"])
+            new_v = ((d["box"][0] + d["box"][2] - tr["box"][0] - tr["box"][2]) / 2 / dt,
+                     (d["box"][1] + d["box"][3] - tr["box"][1] - tr["box"][3]) / 2 / dt)
+            tr["v"] = tuple(0.6 * a + 0.4 * b for a, b in zip(tr["v"], new_v))
+            tr.update(box=d["box"], t=t, seen=t, cls=d["cls"], conf=d["conf"],
+                      hits=tr["hits"] + 1, score=subject_score(d))
+        for di, d in enumerate(dets):
+            if di not in used_d:
+                tracks[next_id] = {"id": next_id, "box": d["box"], "t": t, "seen": t,
+                                   "v": (0.0, 0.0), "cls": d["cls"], "family": family(d["cls"]),
+                                   "conf": d["conf"], "hits": 1, "score": subject_score(d),
+                                   "pred": d["box"]}
+                next_id += 1
+        for tid in [k for k, tr in tracks.items() if t - tr["seen"] > REACQUIRE_MAX]:
+            del tracks[tid]
+            if tid == primary:
+                primary = None
+        visible = {k: tr for k, tr in tracks.items() if tr["seen"] == t}
+        # entering / leaving a vehicle hands the subject over
+        if primary in tracks and primary in visible and tracks[primary]["family"] == "person":
+            p = tracks[primary]["box"]
+            pc = ((p[0] + p[2]) / 2, (p[1] + p[3]) / 2)
+            p_area = (p[2] - p[0]) * (p[3] - p[1])
+            for k, tr in visible.items():
+                b = tr["box"]
+                # a real vehicle: seen for a few frames, not a frame-filling
+                # false hit, and clearly bigger than the person getting in
+                if tr["family"] == "vehicle" and tr["hits"] >= 3 and _inside(pc, b) and \
+                        b[2] - b[0] <= 0.6 and p_area < 0.5 * (b[2] - b[0]) * (b[3] - b[1]):
+                    primary, challenger = k, None
+                    break
+        # the followed person vanished where a vehicle is: they got in
+        if primary in tracks and primary not in visible and \
+                tracks[primary]["family"] == "person":
+            p = tracks[primary]["box"]
+            p_area = max(1e-9, (p[2] - p[0]) * (p[3] - p[1]))
+            inside = [k for k, tr in visible.items() if tr["family"] == "vehicle" and
+                      _intersection(p, tr["box"]) / p_area >= 0.3]
+            if inside:
+                primary, challenger = max(inside, key=lambda k: visible[k]["score"]), None
+        if primary not in tracks or (primary not in visible
+                                     and t - tracks[primary]["seen"] > PREDICT_MAX):
+            if visible:
+                if primary in tracks and tracks[primary]["family"] == "vehicle":
+                    last = tracks[primary]["box"]
+                    lc = ((last[0] + last[2]) / 2, (last[1] + last[3]) / 2)
+                    near = [k for k, tr in visible.items() if tr["family"] == "person"
+                            and math.hypot((tr["box"][0] + tr["box"][2]) / 2 - lc[0],
+                                           (tr["box"][1] + tr["box"][3]) / 2 - lc[1]) < 0.15]
+                    if near:                # got out of the vehicle
+                        primary, challenger = near[0], None
+                if primary not in visible:
+                    primary = max(visible, key=lambda k: visible[k]["score"])
+                    challenger = None
+            elif primary not in tracks:
+                primary = None
+        elif visible and primary in visible:
+            best = max(visible, key=lambda k: visible[k]["score"])
+            if best != primary and visible[best]["score"] >= \
+                    SWITCH_RATIO * visible[primary]["score"]:
+                if challenger != best:
+                    challenger, challenger_since = best, t
+                elif t - challenger_since >= SWITCH_HOLD:
+                    primary, challenger = best, None
+            else:
+                challenger = None
+        if primary is None:
+            out.append({"t": t, "box": None, "state": "none", "track": None, "cls": None})
+            continue
+        tr = tracks[primary]
+        if primary in visible:
+            out.append({"t": t, "box": tr["box"], "state": "observed", "track": primary,
+                        "cls": tr["cls"], "v": tr["v"]})
+        elif t - tr["seen"] <= PREDICT_MAX:
+            decay = max(0.0, 1.0 - (t - tr["seen"]) / PREDICT_MAX)
+            b = tr["box"]
+            dt = t - tr["seen"]
+            vx, vy = tr["v"][0] * decay, tr["v"][1] * decay
+            box = (b[0] + vx * dt, b[1] + vy * dt, b[2] + vx * dt, b[3] + vy * dt)
+            out.append({"t": t, "box": box, "state": "predicted", "track": primary,
+                        "cls": tr["cls"], "v": (vx, vy)})
+        else:
+            out.append({"t": t, "box": None, "state": "lost", "track": primary,
+                        "cls": tr["cls"]})
+    return out
+
+
+# --------------------------------------------------------------- crop path
+
+def crop_width(W, H, panel_w, panel_h, bars=(0.0, 0.0)):
+    """Normalized width of the full-height crop with the panel's aspect."""
+    usable = H * (1.0 - sum(bars))
+    return min(1.0, usable * panel_w / float(panel_h) / float(W))
+
+
+def plan_path(frames, crop_w, cuts=None):
+    """(path [(t, centre)], kinds ["track"|"wide"] per frame)."""
+    half = crop_w / 2.0
+    margin = SAFE_MARGIN * crop_w
+    lo_c, hi_c = half, 1.0 - half
+    path, kinds = [], []
+    camera = None
+    moving = False
+    step = (frames[1]["t"] - frames[0]["t"]) if len(frames) > 1 else 1.0 / SAMPLE_FPS
+    max_step = MAX_SPEED * crop_w * step
+    import framing
+    cuts = cuts or [0.0] * len(frames)
+    for i, f in enumerate(frames):
+        box = f.get("box")
+        if cuts[i] >= framing.CUT_THRESHOLD:
+            camera = None
+        if box is None or f["state"] not in ("observed", "predicted"):
+            kinds.append("unknown")
+            path.append((f["t"], camera if camera is not None else 0.5))
+            continue
+        x1, x2 = box[0], box[2]
+        if x2 - x1 > crop_w * 0.98:
+            kinds.append("big")             # bigger than the crop: show everything
+            path.append((f["t"], camera if camera is not None else (x1 + x2) / 2))
+            continue
+        # The margin is soft: a subject almost as wide as the crop still fits.
+        margin = min(SAFE_MARGIN * crop_w, max(0.0, (crop_w - (x2 - x1)) / 2))
+        vx = (f.get("v") or (0.0, 0.0))[0]
+        lead = max(-LEAD_MAX * crop_w, min(LEAD_MAX * crop_w, vx * LEAD_SECONDS))
+        target = (x1 + x2) / 2 + lead
+        low, high = x2 - half + margin, x1 + half - margin    # subject stays inside
+        if camera is None:
+            camera, moving = target, False
+        else:
+            offset = target - camera
+            if moving or abs(offset) > DEADZONE * crop_w:
+                move = max(-max_step, min(max_step, EASE * offset))
+                camera += move
+                moving = abs(target - camera) > 0.03 * crop_w
+        camera = min(max(camera, low), high)               # safety beats smoothness
+        camera = min(max(camera, lo_c), hi_c)
+        fits = camera - half <= x1 + 1e-6 and camera + half >= x2 - 1e-6
+        kinds.append("track" if fits else "big")
+        path.append((f["t"], camera))
+    return path, kinds
+
+
+def _runs(kinds):
+    i = 0
+    while i < len(kinds):
+        j = i
+        while j < len(kinds) and kinds[j] == kinds[i]:
+            j += 1
+        yield i, j, kinds[i]
+        i = j
+
+
+def segments_from(times, kinds, duration, step):
+    """Merge per-frame kinds ("track", "unknown" = subject position unsure,
+    "big" = subject wider than the crop) into [(start, end, "track"|"wide")].
+
+    Hysteresis so the view never flickers: a short unsure gap between tracked
+    stretches holds the tracked view (the position is predicted), a very
+    short "too big" blip is detection jitter, and a tracked stretch shorter
+    than MIN_TRACK_RUN is not worth a switch - it stays wide."""
+    if not times:
+        return [(0.0, float(duration), "wide")]
+    kinds = list(kinds)
+    for i, j, kind in list(_runs(kinds)):
+        between = 0 < i and j < len(kinds) and kinds[i - 1] == "track" == kinds[j]
+        hold = MAX_GAP_HOLD if kind == "unknown" else MAX_BIG_HOLD
+        if kind != "track" and between and (j - i) * step <= hold:
+            kinds[i:j] = ["track"] * (j - i)
+    for i, j, kind in list(_runs(kinds)):
+        if kind == "track" and (j - i) * step < MIN_TRACK_RUN:
+            kinds[i:j] = ["wide"] * (j - i)
+    kinds = ["track" if k == "track" else "wide" for k in kinds]
+    out = []
+    for i, j, kind in _runs(kinds):
+        out.append((times[i], times[j] if j < len(times) else float(duration), kind))
+    out[0] = (0.0, out[0][1], out[0][2])
+    out[-1] = (out[-1][0], float(duration), out[-1][2])
+    return [(round(a, 3), round(b, 3), k) for a, b, k in out]
+
+
+def smooth_centres(path, kinds, frames, crop_w, window=5):
+    """Moving average inside tracked runs, re-clamped to the safety bounds."""
+    half, margin = crop_w / 2.0, SAFE_MARGIN * crop_w
+    out = list(path)
+    for i, (t, c) in enumerate(path):
+        if kinds[i] != "track":
+            continue
+        values = [path[j][1] for j in range(max(0, i - window // 2),
+                                            min(len(path), i + window // 2 + 1))
+                  if kinds[j] == "track"]
+        c = sum(values) / len(values)
+        box = frames[i].get("box")
+        if box:
+            soft = min(margin, max(0.0, (crop_w - (box[2] - box[0])) / 2))
+            c = min(max(c, box[2] - half + soft), box[0] + half - soft)
+        out[i] = (t, min(max(c, half), 1.0 - half))
+    return out
+
+
+def plan(samples, duration, W, H, panel_w, panel_h, framing="track", facecam=None,
+         manual_x=None):
+    """The complete layout plan for one clip (see the module docstring)."""
+    import framing as framing_mod
+    times = samples.get("times") or []
+    step = 1.0 / float(samples.get("fps") or SAMPLE_FPS)
+    cam = facecam if facecam is not None else find_facecam(samples)
+    shots = camera_shots(samples, cam) if cam.get("found") else []
+    bars = framing_mod.letterbox(samples.get("bars") or [], None,
+                                 framing_mod.LETTERBOX_CROP_SHARE) \
+        if samples.get("bars") else (0.0, 0.0)
+    crop_w = crop_width(W, H, panel_w, panel_h, bars)
+    result = {"version": VERSION, "layout": "stream", "facecam": cam,
+              "camera_shots": [(a, b) for a, b, _ in shots],
+              "facecam_hidden": (hidden_facecam(samples, cam, [(a, b) for a, b, _ in shots])
+                                 if cam.get("found") and cam.get("method") != "manual"
+                                 and samples.get("detector") else []),
+              "camera_shot_face": shots[0][2] if shots else None,
+              "framing": framing, "crop_w": round(crop_w, 4), "bars": bars,
+              "path": [], "segments": [], "subject": None, "status": {}}
+    result["status"]["facecam"] = (cam["method"] == "manual" and "manual") or \
+        ("detected" if cam.get("found") else "not_found")
+    if framing == "wide" or not times:
+        result["segments"] = [(0.0, float(duration), "wide")]
+        result["status"]["tracking"] = "wide (chosen)" if framing == "wide" else "no frames"
+        return result
+    if framing == "manual":
+        x = 0.5 if manual_x is None else float(manual_x)
+        x = min(max(x, crop_w / 2), 1 - crop_w / 2)
+        result["path"] = [(0.0, x)]
+        result["segments"] = [(0.0, float(duration), "track")]
+        result["status"]["tracking"] = "manual position"
+        return result
+    if not samples.get("detector"):
+        result["segments"] = [(0.0, float(duration), "wide")]
+        result["status"]["tracking"] = "off: no object detector available"
+        return result
+    frames = track_subject(samples, cam.get("region") if cam.get("found") else None)
+    path, kinds = plan_path(frames, crop_w, samples.get("cuts"))
+    path = smooth_centres(path, kinds, frames, crop_w)
+    segments = segments_from(times, kinds, duration, step)
+    tracked = [(a, b) for a, b, k in segments if k == "track"]
+    if tracked:
+        # hold the last tracked position through wide stretches (no jumps)
+        result["path"] = path
+    result["segments"] = segments
+    states = [f["state"] for f in frames]
+    n = max(1, len(states))
+    classes = {}
+    for f in frames:
+        if f["state"] == "observed":
+            classes[f["cls"]] = classes.get(f["cls"], 0) + 1
+    tracked_time = sum(b - a for a, b in tracked)
+    result["subject"] = {
+        "observed": round(states.count("observed") / n, 3),
+        "predicted": round(states.count("predicted") / n, 3),
+        "lost": round((states.count("lost") + states.count("none")) / n, 3),
+        "classes": {k: round(v / n, 3) for k, v in sorted(classes.items(),
+                                                          key=lambda kv: -kv[1])},
+        "tracks_used": len({f["track"] for f in frames if f["track"]}),
+        "tracked_share": round(tracked_time / max(1e-6, float(duration)), 3),
+        "label": "tracked subject (detector classes, not identified as the player)"}
+    share = result["subject"]["tracked_share"]
+    result["status"]["tracking"] = ("tracked" if share >= 0.7 else
+                                    "partly tracked, wide view elsewhere" if share > 0 else
+                                    "wide view: no reliable subject")
+    return result
+
+
+def analyze_clip(source, start, duration, framing="track", facecam_manual=None,
+                 manual_x=None, panel=(1080, 1248), project_facecam=None, size=None):
+    """Sample a clip and plan its layout. Never raises for missing models:
+    the plan says what was (not) available."""
+    import vision
+    W, H = size or probe_size(source)
+    detector = vision.load_detector() if framing == "track" else None
+    samples = sample(source, start, duration, detector=detector, size=(W, H))
+    cam = find_facecam(samples, facecam_manual)
+    if not cam.get("found") and project_facecam and project_facecam.get("found"):
+        cam = {**project_facecam, "method": project_facecam.get("method", "") +
+               " (from the whole video)"}
+    result = plan(samples, duration, W, H, panel[0], panel[1], framing, cam, manual_x)
+    result["samples"] = len(samples["times"])
+    result["detector"] = samples.get("detector")
+    result["face_detector"] = samples.get("face_detector")
+    return result
+
+
+def project_facecam(source, duration, cache_dir, count=48, size=None):
+    """Facecam for the whole video from frames spread over it (cached)."""
+    import json
+    import vision
+    cache = Path(cache_dir) / "facecam.json"
+    try:
+        stat = os.stat(source)
+        identity = [str(source), stat.st_size, int(stat.st_mtime), VERSION, count]
+    except OSError:
+        identity = None
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if identity and data.get("identity") == identity:
+            return data["facecam"]
+    except (OSError, ValueError, KeyError):
+        pass
+    import cv2
+    detector = vision.load_detector()
+    kind, faces = face_detector()
+    W, H = size or probe_size(source)
+    w, h = _even(DET_W), _even(DET_W * H / float(W))
+    samples = {"times": [], "faces": [], "objects": [], "gray": [], "fps": 1.0}
+    for k in range(count):
+        t = duration * (k + 0.5) / count
+        try:
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.2f}",
+                                  "-i", str(source), "-frames:v", "1", "-vf",
+                                  f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                  "-"], capture_output=True, check=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if len(raw) < w * h * 3:
+            continue
+        import numpy as np
+        frame = np.frombuffer(raw[:w * h * 3], np.uint8).reshape(h, w, 3)
+        samples["times"].append(round(t, 2))
+        samples["faces"].append(faces_in(kind, faces, frame))
+        samples["objects"].append(detector.detect(frame) if detector else [])
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        samples["gray"].append(cv2.resize(g, (320, max(2, int(320 * h / w)))))
+    cam = find_facecam(samples)
+    cam["sampled_frames"] = len(samples["times"])
+    if identity:
+        try:
+            cache.write_text(json.dumps({"identity": identity, "facecam": cam}),
+                             encoding="utf-8")
+        except OSError:
+            pass
+    return cam

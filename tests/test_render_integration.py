@@ -104,7 +104,7 @@ def test_cli_render_preserves_project_settings_and_copies_exports(source, tmp_pa
     import sys
     import projects
     path = tmp_path / "saved project"
-    projects.init_project(path, str(source), {"aspect": "9:16", "layout": "split"})
+    projects.init_project(path, str(source), {"aspect": "9:16", "layout": "split", "min_len": 1})
     projects.atomic_json(path / "transcript.json", {"video": str(source), "duration": 3,
         "words": [{"word": "Hello.", "start": 0.5, "end": 1.5}]})
     projects.atomic_json(path / "segments.json", [{"start": 0.5, "end": 2, "hook": "hello", "overall": 6}])

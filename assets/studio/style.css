@@ -2367,3 +2367,44 @@ button.danger {
   padding: 8px;
   border-radius: 6px;
 }
+
+.stream-settings {
+  border: 1px solid var(--line, #3334);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 6px 0 10px;
+}
+.stream-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+.facecam-stage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  cursor: crosshair;
+  user-select: none;
+}
+.facecam-stage img {
+  display: block;
+  max-width: 100%;
+}
+.facecam-box {
+  position: absolute;
+  border: 2px solid #ffcc00;
+  background: #ffcc0033;
+  pointer-events: none;
+}
+.layout-preview-image {
+  display: block;
+  width: 180px;
+  max-width: 100%;
+  margin-top: 6px;
+  border-radius: 6px;
+}
+.candidate-visual {
+  font-size: 0.8em;
+  opacity: 0.85;
+}

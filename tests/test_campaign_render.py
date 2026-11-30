@@ -86,7 +86,7 @@ def campaign_with_logo(brief=BRIEF, approve=True):
 def render_project(tmp_path, campaign_id, words=None, segments=None):
     video = make_video(tmp_path / "source.mp4")
     state = projects.create_project(tmp_path / "projects", str(video),
-                                    {"clip_mode": "story", "loudnorm": False})
+                                    {"clip_mode": "story", "loudnorm": False, "min_len": 1})
     path = projects.project_path(tmp_path / "projects", state["id"])
     projects.atomic_json(path / "transcript.json", {
         "video": str(video), "duration": 12.0,

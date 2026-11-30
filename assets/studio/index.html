@@ -831,8 +831,66 @@
                 >Framing<select name="layout">
                   <option value="single">Single frame / face tracking</option>
                   <option value="split">Podcast · two stacked speakers</option>
+                  <option value="stream">
+                    Gaming · streamer on top, gameplay below
+                  </option>
                 </select></label
               >
+              <fieldset id="stream-settings" class="stream-settings" hidden>
+                <legend>Streamer / gameplay layout</legend>
+                <div class="pair">
+                  <label
+                    >Facecam share of height<input
+                      name="split_ratio"
+                      type="number"
+                      min="0.25"
+                      max="0.5"
+                      step="0.01"
+                      value="0.35" /></label
+                  ><label
+                    >Gameplay framing<select name="gameplay_framing">
+                      <option value="track">Follow the subject</option>
+                      <option value="wide">Whole frame (wide)</option>
+                      <option value="manual">Fixed position</option>
+                    </select></label
+                  >
+                </div>
+                <label
+                  >Fixed gameplay position (0–1, manual framing)<input
+                    name="gameplay_x"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    placeholder="0.5"
+                /></label>
+                <input type="hidden" name="facecam_region" id="facecam-region" />
+                <div class="stream-actions">
+                  <button type="button" id="facecam-detect">Detect facecam</button>
+                  <button type="button" id="facecam-mark">Mark facecam</button>
+                  <button type="button" id="facecam-clear">Use detection</button>
+                  <button type="button" id="layout-preview">Preview layout</button>
+                </div>
+                <p class="hint" id="stream-status">
+                  The facecam is detected automatically when clips are made. Mark
+                  it by hand only if detection fails.
+                </p>
+                <div id="facecam-picker" class="facecam-picker" hidden>
+                  <p class="hint">
+                    Drag a rectangle around the webcam, then press Save settings.
+                  </p>
+                  <div class="facecam-stage">
+                    <img id="facecam-frame" alt="Source frame for marking the facecam" />
+                    <div id="facecam-box" class="facecam-box" hidden></div>
+                  </div>
+                </div>
+                <img
+                  id="layout-preview-image"
+                  class="layout-preview-image"
+                  alt="Layout preview"
+                  hidden
+                />
+              </fieldset>
               <p class="hint">
                 Split-screen uses 9:16. Set each speaker's horizontal position
                 for fixed-camera footage.

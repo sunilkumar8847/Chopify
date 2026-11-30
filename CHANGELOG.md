@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Long-form gaming clips: 75-120 s stories, streamer on top, tracked gameplay
+- Story discovery (prompt v7): the judge follows whole situations (setup,
+  event, reaction, payoff) and gives each story's natural range, the wider
+  range that still belongs to the same story, and its beats. Chopify, not the
+  AI, enforces the length: a short story grows only inside its related range
+  (never padded with unrelated footage) and is rejected with the reason
+  otherwise; a long one never loses its setup or payoff. Starts on "and/but..."
+  move back, ends on a dangling word move forward. Parts are 6 minutes with a
+  2-minute overlap, so every story up to 120 s lies inside one part. (Prompt v6,
+  which stated the length as a hard rule, made the 20B judge refuse every part
+  of the real GTA video: "no event that lasts 75-120 seconds".)
+- New story projects default to 75-120 s; story clips under the project minimum
+  are never exported; a campaign maximum below the minimum is reported as a
+  clip length conflict.
+- Story clip boundaries are whole words and whole sentences, with exact
+  limits (no tolerance): before render each story clip's start moves to the
+  beginning of its sentence and a cut ending moves forward to where the
+  sentence finishes (however far, within the maximum) or back to the previous
+  complete sentence; a short clip is extended into the following pause or by
+  whole sentences. A clip with no valid boundary inside the limits, or whose
+  encoded file measures outside them (ffprobe), is not exported and is marked
+  for review. Tightening is skipped when it would take a story under its minimum.
+- A long provider rate limit ("wait about 2034s") stops AI calls for the rest of
+  the run; judged parts are cached and the next Find clips judges only the rest.
+- Visual check (`visual_check.py`): every selected story is sampled at 1 frame/s
+  and checked with local CPU detectors (NanoDet-Plus, Apache-2.0, 3.8 MB, via
+  OpenCV; YuNet faces). What the transcript describes (vehicle, aircraft, boat,
+  bike, people) is compared with what is detected outside the facecam; a story
+  whose described subject is never seen moves to review. Helicopters cannot be
+  verified (no such class). Evidence stays separated: transcript, audio,
+  visual, unverified.
+- Layout "stream" (`gamelayout.py`, `render_clips._stream_graph`): facecam on
+  top (35 % by default), gameplay below, 1080x1920. The webcam region is found
+  from the small face that stays in a corner plus the detected person box around
+  it (cut-out webcams), snapped to a visible border, or marked by hand in Studio
+  (saved per project). The webcam is covered in the gameplay panel with a
+  feathered, mirrored blur of the gameplay next to it, so the streamer never
+  appears twice; editor cuts to a full-screen camera put the face on top and a
+  dim blur below. The gameplay crop follows the tracked subject (people and
+  vehicles; person-to-vehicle hand-over; prediction, reacquisition) with safe
+  margins, lead, easing and a speed limit, and shows the whole frame whenever
+  the subject is unknown or too big. Captions sit just below the facecam.
+- Renders are fully decoded after encoding (not only probed), and an existing
+  clip is never overwritten (`name-2.mp4`).
+- Studio: layout option, split ratio, gameplay framing (follow / wide / fixed),
+  facecam detection, a drag-to-mark facecam tool, a composed layout preview,
+  and per-clip visual/story-length lines.
+
 ### Fix: story mode found almost no clips, and the candidate list crashed
 - Studio: story-mode candidates have boundary notes without `original`, so
   the candidate list threw an error and left a stale "No scored candidates

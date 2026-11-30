@@ -278,7 +278,7 @@ def test_project_view_shows_the_real_device_and_cpu_warning(browser, studio, mon
 # ------------------------------------------------------------- storage
 
 def _project_with_clips(studio, names=("001-ab12-hook.mp4", "002-cd34-other.mp4")):
-    state = projects.create_project(studio.app.root, URL, {})
+    state = projects.create_project(studio.app.root, URL, {"min_len": 15})
     path = projects.project_path(studio.app.root, state["id"])
     (path / "clips").mkdir()
     for name in names:
@@ -437,7 +437,7 @@ def test_new_project_form_defaults_to_shorts(browser, studio):
     click_find_clips(browser)
     browser.wait("!document.querySelector('#project-view').hidden", timeout=15)
     saved = studio.app.list_projects()[0]["options"]
-    assert (saved["aspect"], saved["min_len"], saved["max_len"]) == ("9:16", 15, 120)
+    assert (saved["aspect"], saved["min_len"], saved["max_len"]) == ("9:16", 75, 120)
 
 
 # ------------------------------------------------- Phase 0: compliance
@@ -802,7 +802,7 @@ def test_story_candidates_render_with_breakdown_and_discovery_details(browser, s
     ``original``; the list crashed and showed a stale "No scored candidates"."""
     import story
     from test_story import FakeJudge, proposal, talk
-    state = projects.create_project(studio.app.root, URL, {"clip_mode": "story"})
+    state = projects.create_project(studio.app.root, URL, {"clip_mode": "story", "min_len": 15})
     path = projects.project_path(studio.app.root, state["id"])
     (path / "transcript.json").write_text(json.dumps({"words": talk(900), "duration": 900.0}),
                                           encoding="utf-8")
@@ -837,3 +837,59 @@ def test_story_candidates_render_with_breakdown_and_discovery_details(browser, s
     saved = json.loads((path / "segments.json").read_text(encoding="utf-8"))
     assert [s["hook"] for s in saved] == ["Shark attack", "Car chase", "Weak walk"]
     assert browser.exceptions == []
+
+
+def test_stream_layout_settings_facecam_marking_and_visual_line(browser, studio):
+    """Streamer/gameplay layout: the settings appear for the stream layout, a
+    dragged facecam rectangle is saved as the project's facecam region, and
+    candidate cards show the visual-check result and the story length."""
+    state = projects.create_project(studio.app.root, URL, {"clip_mode": "story"})
+    path = projects.project_path(studio.app.root, state["id"])
+    (path / "segments.json").write_text(json.dumps([{
+        "start": 10, "end": 95, "duration": 85, "hook": "Car chase", "overall": 8,
+        "story": {"natural_seconds": 62, "flags": []},
+        "visual": {"status": "verified", "checks": [{"claim": "vehicle", "status": "seen"}]},
+        "evidence": {"transcript": True, "audio": True, "visual": "verified"}}]),
+        encoding="utf-8")
+    projects.update_project(path, lambda s: s.update(status="review"))
+    open_studio(browser, studio)
+    browser.evaluate(f"selectProject('{state['id']}')", await_promise=True)
+    browser.wait("document.querySelectorAll('#candidates .candidate').length === 1", timeout=10)
+    text = browser.evaluate("document.querySelector('#candidates').textContent")
+    assert "visually verified (vehicle seen)" in text and "story 1m 02s as told" in text
+    assert browser.evaluate("document.querySelector('#stream-settings').hidden") is True
+    browser.evaluate("""(() => { const s = document.querySelector('#settings-form').elements.layout;
+        s.value = 'stream'; s.dispatchEvent(new Event('change')); })()""")
+    assert browser.evaluate("document.querySelector('#stream-settings').hidden") is False
+    # drag a rectangle on a stand-in frame (the real one comes from the source video)
+    browser.evaluate("""(() => {
+        const c = document.createElement('canvas'); c.width = 320; c.height = 180;
+        document.querySelector('#facecam-picker').hidden = false;
+        document.querySelector('#facecam-frame').src = c.toDataURL();
+    })()""")
+    browser.wait("document.querySelector('#facecam-frame').complete && "
+                 "document.querySelector('.facecam-stage').getBoundingClientRect().width > 0",
+                 timeout=10)
+    browser.evaluate("""(() => {
+        const stage = document.querySelector('.facecam-stage');
+        const r = stage.getBoundingClientRect();
+        const at = (fx, fy, type) => stage.dispatchEvent(new PointerEvent(type, {
+            clientX: r.left + fx * r.width, clientY: r.top + fy * r.height, pointerId: 1,
+            bubbles: true}));
+        at(0.0, 0.55, 'pointerdown'); at(0.2, 0.8, 'pointermove'); at(0.28, 1.0, 'pointerup');
+    })()""")
+    region = json.loads(browser.evaluate(
+        "document.querySelector('#settings-form').elements.facecam_region.value"))
+    assert region["x"] == 0 and abs(region["y"] - 0.55) < 0.02
+    assert abs(region["w"] - 0.28) < 0.02 and abs(region["h"] - 0.45) < 0.02
+    browser.evaluate("document.querySelector('#settings-form').elements.split_ratio.value = '0.4'")
+    browser.evaluate("document.querySelector('#settings-form').requestSubmit()")
+    for _ in range(50):
+        options = projects.read_project(path)["options"]
+        if options["layout"] == "stream":
+            break
+        time.sleep(0.2)
+    assert options["layout"] == "stream" and options["split_ratio"] == 0.4
+    assert options["facecam"]["x"] == 0 and abs(options["facecam"]["y"] - 0.55) < 0.02
+    assert browser.exceptions == []
+    assert not [c for c in browser.console if c["level"] == "error"]

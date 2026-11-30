@@ -52,6 +52,53 @@ HERE = Path(__file__).resolve().parent
 STATIC = HERE / "assets" / "studio"
 
 
+def layout_action(path, project_id, state, action, body):
+    """Streamer/gameplay layout tools: a source frame for marking the
+    facecam, facecam detection over the whole video, and a composed still."""
+    import gamelayout
+    data = projects.read_json(path / "transcript.json")
+    source = Path(data["video"])
+    if not source.is_file():
+        raise ValueError("The source video is not on this computer (long sources render "
+                         "from sections); mark the facecam after a full download.")
+    duration = float(data.get("duration") or 0)
+    W, H = gamelayout.probe_size(source)
+    out = path / "previews"
+    out.mkdir(exist_ok=True)
+    stamp = int(time.time())
+    cam = gamelayout.project_facecam(source, duration, path, size=(W, H))
+    t = body.get("t")
+    if not isinstance(t, (int, float)) or isinstance(t, bool) or not 0 <= t <= duration:
+        segments = projects.read_json(path / "segments.json") if \
+            (path / "segments.json").exists() else []
+        t = (float(segments[0]["start"]) + float(segments[0]["end"])) / 2 if segments \
+            else duration * 0.4
+    result = {"facecam": cam, "source_size": [W, H], "t": round(float(t), 2)}
+    if action in ("layout-frame", "layout-detect"):
+        frame = out / "_layout-source.png"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-ss", f"{t:.2f}", "-i",
+                        str(source), "-frames:v", "1", "-vf", "scale=960:-2", str(frame)],
+                       check=True, capture_output=True)
+        result["frame"] = f"/media/{project_id}/previews/{frame.name}?v={stamp}"
+        return result
+    options = projects.validate_options(state["options"])
+    manual = options["facecam"]
+    stream = {"split": options["split_ratio"], "framing": options["gameplay_framing"],
+              "gameplay_x": options["gameplay_x"],
+              "facecam": [manual[k] for k in "xywh"] if manual else None,
+              "project_facecam": cam}
+    image = out / "_layout-preview.png"
+    lay = render_clips.stream_still(source, float(t), W, H, stream, image)
+    result.update(facecam=lay["facecam"], tracking=(lay.get("status") or {}).get("tracking"),
+                  subject=lay.get("subject"))
+    if not lay["facecam"].get("found"):
+        raise ValueError("No facecam found for the preview: "
+                         + str(lay["facecam"].get("reason") or "")
+                         + ". Press Mark facecam and drag a rectangle around the webcam.")
+    result["image"] = f"/media/{project_id}/previews/{image.name}?v={stamp}"
+    return result
+
+
 def project_detail(root, project_id):
     """Build the JSON payload for one project, including selection.json."""
     path = projects.project_path(root, project_id)
@@ -1801,6 +1848,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.app.start_recording(project_id, settings)
                     elif action == "record-finalize":
                         self.app.finalize_recording(project_id)
+                    elif action in ("layout-frame", "layout-detect", "layout-preview"):
+                        return self.send_json(layout_action(path, project_id, state, action,
+                                                            body))
                     else:
                         return self.send_json({"error": "Not found."}, 404)
                     return self.send_json({"ok": True})
@@ -2013,9 +2063,16 @@ class Handler(BaseHTTPRequestHandler):
                     f"This video already has a project ({existing['id']}). Link that "
                     "project to the campaign instead.")
             raw = body.get("options") if isinstance(body.get("options"), dict) else {}
-            options = projects.validate_options({**projects.NEW_PROJECT_DEFAULTS,
-                                                 **projects.ai_defaults(raw), **raw,
-                                                 "clip_mode": "story"})
+            options = {**projects.NEW_PROJECT_DEFAULTS, **projects.ai_defaults(raw), **raw,
+                       "clip_mode": "story"}
+            try:
+                import campaign_context
+                limits = campaign_context.duration_limits(campaign_context.load(campaign_id))
+            except Exception:       # no readable requirements: keep the defaults
+                limits = (None, None)
+            options = projects.validate_options(projects.campaign_lengths(
+                options, limits, chosen=[k for k in ("min_len", "max_len")
+                                         if raw.get(k) is not None]))
             state = projects.create_project(app.root, source, options)
             path = projects.project_path(app.root, state["id"])
             projects.set_campaign(path, campaign_id)     # before discovery starts

@@ -172,7 +172,8 @@ def campaign_project(tmp_path, monkeypatch, ctx, stories):
     monkeypatch.setattr(projects.dt, "transcribe", whisper)
     judge = FakeJudge(stories)
     monkeypatch.setattr(story, "available", lambda options: judge)
-    state = projects.create_project(tmp_path / "projects", str(video), {"clip_mode": "story"})
+    state = projects.create_project(tmp_path / "projects", str(video),
+                                    {"clip_mode": "story", "min_len": 15})
     path = projects.project_path(tmp_path / "projects", state["id"])
     projects.set_campaign(path, ctx["id"])
     return path, judge
@@ -210,7 +211,7 @@ def test_impossible_campaign_length_rules_are_reported(tmp_path, monkeypatch):
     ctx = campaign_context.load(c["id"])
     assert ctx["source"] == "draft" and campaign_context.duration_limits(ctx) == (90.0, 30.0)
     path, judge = campaign_project(tmp_path, monkeypatch, ctx, lambda first: [])
-    with pytest.raises(ValueError, match="cannot be met"):
+    with pytest.raises(ValueError, match="Clip length conflict"):
         projects.run_project(path, action="prepare")
     assert judge.calls == []                                                # no AI spent
 
@@ -265,6 +266,56 @@ def test_studio_production_routes(tmp_path, monkeypatch):
         assert p["candidates"]["items"][0]["matched"]
         status, _ = call(f"/api/campaigns/{ctx['id']}/videos", {"source": ""})
         assert status == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.app.close()
+        thread.join()
+
+
+def test_campaign_lengths_fit_new_story_defaults_inside_the_campaign_range():
+    # Regression: the 75-120 s story defaults made every new project of a
+    # short-clip campaign (e.g. 10-45 s) fail with "Clip length conflict".
+    defaults = {**projects.NEW_PROJECT_DEFAULTS}
+    fitted = projects.campaign_lengths(defaults, (10, 45))
+    assert (fitted["min_len"], fitted["max_len"]) == (15, 45)
+    assert projects.campaign_lengths(defaults, (20, 45))["min_len"] == 20
+    assert projects.campaign_lengths(defaults, (None, 30))["min_len"] == 15
+    long = projects.campaign_lengths(defaults, (90, None))
+    assert (long["min_len"], long["max_len"]) == (90, 120)
+    roomy = projects.campaign_lengths(defaults, (None, 180))       # the defaults already fit
+    assert (roomy["min_len"], roomy["max_len"]) == (75, 120)
+    assert projects.campaign_lengths(defaults, (None, None)) == defaults
+    # Lengths the user chose are kept; discovery then reports the conflict.
+    chosen = projects.campaign_lengths({**defaults, "min_len": 75}, (10, 45), chosen=("min_len",))
+    assert (chosen["min_len"], chosen["max_len"]) == (75, 45)
+
+
+def test_new_campaign_video_gets_lengths_that_fit_the_campaign(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+    import dashboard
+    ctx = approved_campaign()                       # at least 20 s, at most 45 s
+    monkeypatch.setattr(dashboard.Studio, "_run", lambda *a, **k: 0)   # no pipeline run
+    first, second = _video(tmp_path / "a.mp4", 2), _video(tmp_path / "b.mp4", 3)
+    httpd = dashboard.make_server(tmp_path / "projects", port=0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    def add(source, options=None):
+        body = {"source": str(source), **({"options": options} if options else {})}
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_port}/api/campaigns/{ctx['id']}/videos",
+            data=json.dumps(body).encode(),
+            headers={"X-Chopify-Token": httpd.app.token, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 201
+            return json.load(r)["options"]
+    try:
+        options = add(first)
+        assert (options["min_len"], options["max_len"]) == (20, 45)
+        options = add(second, {"min_len": 30})                  # the user's choice is kept
+        assert (options["min_len"], options["max_len"]) == (30, 45)
     finally:
         httpd.shutdown()
         httpd.server_close()

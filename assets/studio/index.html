@@ -2,45 +2,70 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="robots" content="noindex,nofollow" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0e1013" />
     <title>Chopify Studio · Local video workspace</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/style.css" />
     <script src="/app.js" defer></script>
   </head>
   <body>
-    <aside class="rail">
-      <a class="wordmark" href="/" aria-label="Chopify Studio home"
-        ><span class="mark">c/</span>chopify<span class="version"
-          >STUDIO</span
-        ></a
-      >
-      <div class="local">
-        <span class="dot"></span> Processing stays on this computer
-      </div>
-      <button id="new-project" class="primary wide">＋ New project</button>
-      <button id="open-dashboard" class="wide rail-dashboard">
-        ▤ Dashboard <span id="dash-badge" class="dash-badge" hidden></span>
-      </button>
-      <button id="open-campaigns" class="wide rail-dashboard">◎ Campaigns</button>
-      <div class="rail-heading">
-        YOUR PROJECTS <span id="project-count">0</span>
-      </div>
-      <p id="source-slots" class="source-slots" aria-live="polite" hidden></p>
-      <nav id="projects" aria-label="Saved projects">
-        <p class="muted">No projects yet.</p>
-      </nav>
-      <div class="rail-footer">
-        Your footage. Your machine.<br /><span
-          >Whisper · ffmpeg · optional Ollama</span
+    <a class="skip-link" href="#main">Skip to content</a>
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v11h4.5v-6h4v6h4.5V9"/></symbol>
+      <symbol id="i-projects" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.6"/></symbol>
+      <symbol id="i-campaigns" viewBox="0 0 24 24"><path d="M5.5 21V4"/><path d="M5.5 4.5h11.5l-2.4 4 2.4 4H5.5"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><path d="M20.5 3.5 10.5 13.5"/><path d="M20.5 3.5 14 20.5l-3.5-7-7-3.5z"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+    </svg>
+    <aside class="rail" aria-label="Chopify">
+      <div class="rail-icons">
+        <a class="wordmark" href="/" aria-label="Chopify Studio home"
+          ><span class="mark" aria-hidden="true">c/</span><span class="wordmark-text">chopify</span><span class="version"
+            >Studio</span
+          ></a
         >
+        <nav class="main-nav" aria-label="Main">
+          <button type="button" id="open-home" class="nav-item" data-nav="home"
+            ><svg class="icon" aria-hidden="true"><use href="#i-home" /></svg><span class="nav-label">Home</span></button>
+          <button type="button" id="open-dashboard" class="nav-item" data-nav="dashboard"
+            ><svg class="icon" aria-hidden="true"><use href="#i-projects" /></svg><span class="nav-label">Projects</span>
+            <span id="dash-badge" class="dash-badge" title="Projects that need attention" hidden></span></button>
+          <button type="button" id="open-campaigns" class="nav-item" data-nav="campaigns"
+            ><svg class="icon" aria-hidden="true"><use href="#i-campaigns" /></svg><span class="nav-label">Campaigns</span></button>
+          <button type="button" id="open-share" class="nav-item" data-nav="share" aria-label="Share &amp; Export"
+            ><svg class="icon" aria-hidden="true"><use href="#i-share" /></svg><span class="nav-label">Share</span></button>
+          <button type="button" id="open-settings" class="nav-item" data-nav="settings"
+            ><svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg><span class="nav-label">Settings</span></button>
+        </nav>
+      </div>
+      <div class="rail-panel">
+        <div class="rail-heading">
+          Projects <span id="project-count">0</span>
+        </div>
+        <p id="source-slots" class="source-slots" aria-live="polite" hidden></p>
+        <nav id="projects" aria-label="Saved projects">
+          <p class="muted">No projects yet.</p>
+        </nav>
+        <div class="rail-footer">
+          <div class="local"><span class="dot"></span> Processing stays on this computer</div>
+          <span>Whisper · ffmpeg · optional Ollama</span>
+        </div>
       </div>
     </aside>
-    <main>
+    <main id="main" tabindex="-1">
       <header class="topbar">
-        <span>THE LOCAL CUTTING ROOM</span
-        ><span id="connection"><span class="dot"></span> Local session</span>
+        <nav id="breadcrumb" class="breadcrumb" aria-label="Breadcrumb"
+          ><ol><li><span aria-current="page">Home</span></li></ol></nav
+        ><div class="topbar-actions"
+          ><span id="connection"><span class="dot"></span> Local session</span
+          ><button id="new-project" class="primary" type="button" aria-label="New project"
+            ><svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg><span class="nav-label">New project</span></button
+        ></div>
       </header>
       <div id="connection-banner" class="connection-banner" role="alert" hidden></div>
       <div id="notice" role="status" aria-live="polite" hidden></div>
@@ -48,7 +73,7 @@
         <div class="dash-head">
           <div>
             <span class="eyebrow">CAMPAIGN WORKSPACE</span>
-            <h1 class="dash-title">Campaigns, <em>in one place.</em></h1>
+            <h1 class="page-title">Campaigns</h1>
             <p class="muted">
               Keep each clipping campaign's brief, permitted sources, logo and
               reference files together. Profiles are stored on this computer,
@@ -215,11 +240,11 @@
       <section id="dashboard-view" class="view" hidden>
         <div class="dash-head">
           <div>
-            <span class="eyebrow">AUTOMATION DASHBOARD</span>
-            <h1 class="dash-title">Everything, <em>at a glance.</em></h1>
+            <span class="eyebrow">PROJECTS</span>
+            <h1 class="page-title">Projects</h1>
             <p class="muted">
-              Sources, transcription, clips, renders and uploads for every
-              project. Nothing is ever published without your approval.
+              Every project's progress, the job queue and the upload queue.
+              Open a project to review, edit and export its clips.
             </p>
           </div>
           <div class="dash-controls" role="group" aria-label="Queue controls">
@@ -231,10 +256,40 @@
           </div>
         </div>
         <div id="dash-cards" class="dash-cards" aria-live="polite"></div>
-        <section class="panel dash-panel">
+        <section id="dash-projects" class="panel dash-panel is-grid" aria-labelledby="dash-projects-title">
           <div class="panel-title">
-            <h2>Pipeline</h2>
+            <h2 id="dash-projects-title">All projects</h2>
             <span id="dash-project-count">0 PROJECTS</span>
+          </div>
+          <div class="dash-toolbar" role="search" aria-label="Find projects">
+            <label class="search-field"
+              ><svg class="icon" aria-hidden="true"><use href="#i-search" /></svg
+              ><span class="sr-only">Search projects</span
+              ><input id="dash-search" type="search" name="project-search" autocomplete="off"
+                spellcheck="false" placeholder="Search by title, source or ID…"
+            /></label>
+            <label class="inline-select">Status
+              <select id="dash-filter" name="project-status">
+                <option value="all">All projects</option>
+                <option value="active">In progress</option>
+                <option value="review">Ready for review</option>
+                <option value="complete">Exported</option>
+                <option value="attention">Needs attention</option>
+              </select>
+            </label>
+            <label class="inline-select">Sort
+              <select id="dash-sort" name="project-sort">
+                <option value="updated">Recently updated</option>
+                <option value="created">Newest first</option>
+                <option value="title">Title A–Z</option>
+                <option value="clips">Most clips</option>
+              </select>
+            </label>
+            <span id="dash-result-count" class="dash-result-count" aria-live="polite"></span>
+            <div class="segmented" role="group" aria-label="Project layout">
+              <button type="button" data-dash-layout="grid" aria-pressed="true">Grid</button
+              ><button type="button" data-dash-layout="list" aria-pressed="false">List</button>
+            </div>
           </div>
           <div class="dash-legend muted">
             <span><i class="stage-dot done"></i>done</span>
@@ -269,8 +324,8 @@
             </div>
             <ul id="dash-uploads" class="dash-list"></ul>
             <p class="hint">
-              Uploads start only after you approve a clip in its project
-              (Publish… → Upload to YouTube…). Private by default.
+              Uploads start only after you approve a clip (Share &amp; Export, or
+              Publish… on a clip → Upload to YouTube…). Private by default.
             </p>
           </section>
           <section class="panel dash-panel">
@@ -281,196 +336,6 @@
             <ul id="dash-jobs" class="dash-list"></ul>
           </section>
         </div>
-        <div class="dash-grid">
-          <section class="panel dash-panel">
-            <div class="panel-title">
-              <h2>Channel monitoring</h2>
-              <span id="dash-monitor-state">OFF</span>
-            </div>
-            <p class="hint">
-              New videos on these channels become projects (and live streams
-              become recordings) automatically, within the daily limit.
-              Existing videos are skipped. Clips are never uploaded
-              automatically.
-            </p>
-            <ul id="dash-channels" class="dash-list"></ul>
-            <form id="dash-channel-form" class="dash-inline">
-              <label class="sr-only" for="dash-channel-url">Channel URL</label>
-              <input
-                id="dash-channel-url"
-                placeholder="Your channel URL, or type: mine"
-                required
-              /><label class="sr-only" for="dash-channel-label">Label</label
-              ><input id="dash-channel-label" placeholder="Label (optional)" />
-              <button type="submit">Add channel</button>
-            </form>
-            <p class="hint">
-              Monitoring uses the official YouTube Data API for your own
-              connected channel only. New uploads are listed with a link;
-              nothing is downloaded.
-            </p>
-            <button id="dash-check-now" type="button">Check channels now</button>
-          </section>
-          <section class="panel dash-panel">
-            <div class="panel-title">
-              <h2>Automation settings</h2>
-              <span id="dash-usage"></span>
-            </div>
-            <form id="dash-settings-form" class="dash-settings">
-              <label class="check"
-                ><input name="monitor_enabled" type="checkbox" /> Monitor
-                channels</label
-              >
-              <label
-                >Check every (minutes)<input
-                  name="monitor_interval_minutes"
-                  type="number"
-                  min="5"
-                  max="1440"
-              /></label>
-              <label
-                >New sources per day (monitoring)<input
-                  name="max_new_sources_per_day"
-                  type="number"
-                  min="0"
-                  max="100"
-              /></label>
-              <label
-                >For a new video<select name="new_source_action">
-                  <option value="prepare">Find clips (review first)</option>
-                  <option value="all">Find clips and export</option>
-                  <option value="none">Only create the project</option>
-                </select></label
-              >
-              <label
-                >New project format<select name="aspect">
-                  <option>9:16</option>
-                  <option>16:9</option>
-                  <option>1:1</option>
-                </select></label
-              >
-              <label class="check"
-                ><input name="record_live" type="checkbox" /> Record live
-                streams found by monitoring</label
-              >
-              <label class="check"
-                ><input name="resume_after_restart" type="checkbox" /> Resume
-                interrupted jobs when Studio starts</label
-              >
-              <button class="wide" type="submit">Save automation settings</button>
-            </form>
-          </section>
-        </div>
-        <section id="discover-panel" class="panel dash-panel">
-          <div class="panel-title">
-            <h2>Discover gaming videos</h2>
-            <span id="discover-usage">OFFICIAL YOUTUBE DATA API</span>
-          </div>
-          <form id="discover-form" class="dash-settings discover-form" role="search">
-            <label>Game or keywords<input name="q" maxlength="100" placeholder="GTA 6" /></label>
-            <label class="check"><input type="checkbox" name="live" /> Live now</label>
-            <label>Order<select name="order">
-                <option value="relevance">Relevance</option>
-                <option value="date">Newest</option>
-                <option value="viewCount">Most viewed</option></select></label>
-            <label>Region<input name="region" maxlength="2" placeholder="IN" /></label>
-            <button type="submit">Search YouTube</button>
-            <button type="button" id="discover-popular">Popular gaming</button>
-          </form>
-          <p class="hint">Results come straight from YouTube and open on YouTube. "Add to list"
-            only remembers the link: Chopify never downloads YouTube videos.
-            <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">YouTube Terms of Service</a></p>
-          <p id="discover-attribution" class="discover-attribution" hidden></p>
-          <div id="discover-results" class="discover-results" aria-live="polite"></div>
-          <h3 class="ai-subtitle">Your list</h3>
-          <div id="discover-watch" class="discover-results"></div>
-        </section>
-        <section id="live-panel" class="panel dash-panel">
-          <div class="panel-title">
-            <h2>Live sessions</h2>
-            <span id="live-summary">OBS FOLDER · SRT · DIRECT FEEDS</span>
-          </div>
-          <form id="live-form" class="dash-settings live-form">
-            <label>Source type<select name="kind">
-                <option value="obs_folder">OBS output folder (record as MKV)</option>
-                <option value="srt">SRT (srt://host:port?mode=listener)</option>
-                <option value="url">Direct media URL or YouTube live link</option>
-              </select></label>
-            <label>Folder or address<input name="source" required
-                placeholder="D:\OBS\Recordings  or  srt://0.0.0.0:9000?mode=listener" /></label>
-            <label>Name<input name="title" maxlength="80" placeholder="GTA night stream" /></label>
-            <button type="submit">Start live session</button>
-          </form>
-          <p class="hint">Up to 5 sources at once (live sessions and videos together). A YouTube
-            link must be live now (use Find clips for videos). Chopify keeps a rolling buffer of the last 30 minutes;
-            moments marked for clips are kept until their clip is made.</p>
-          <div id="live-sessions" class="live-sessions" aria-live="polite"></div>
-        </section>
-        <section id="ai-panel" class="panel dash-panel">
-          <div class="panel-title">
-            <h2>AI</h2>
-            <span id="ai-summary">FREE-ONLY</span>
-          </div>
-          <form id="ai-mode-form" class="dash-settings ai-mode">
-            <label class="check"><input type="checkbox" name="free_only" /> Free-only mode
-              (unknown prices count as paid)</label>
-            <label class="check"><input type="checkbox" name="paid_calls" /> Allow paid AI calls
-              within the budgets below</label>
-            <label>Daily paid budget (USD)<input name="daily_paid_budget_usd" type="number"
-                min="0" max="10000" step="0.01" /></label>
-            <label>Monthly paid budget (USD)<input name="monthly_paid_budget_usd" type="number"
-                min="0" max="10000" step="0.01" /></label>
-            <label class="check"><input type="checkbox" name="local_fallback" /> Local fallback
-              when a cloud provider is down (never to a paid provider)</label>
-            <div id="ai-routes" class="ai-routes"></div>
-            <button type="submit">Save AI settings</button>
-          </form>
-          <p id="ai-result" class="hint" role="status" hidden></p>
-          <div id="ai-env" class="ai-env"></div>
-          <div id="ai-providers" class="ai-providers"></div>
-          <h3 class="ai-subtitle">Usage (last 30 days)</h3>
-          <div class="table-wrap">
-            <table class="dash-table ai-usage">
-              <thead>
-                <tr>
-                  <th>Provider</th><th>Model</th><th>Capability</th><th>Requests</th>
-                  <th>Failed / blocked / limited</th><th>Audio min</th><th>Tokens in / out</th>
-                  <th>Cost</th><th>Avg latency</th><th>Free</th>
-                </tr>
-              </thead>
-              <tbody id="ai-usage-rows"></tbody>
-            </table>
-          </div>
-        </section>
-        <section id="storage-panel" class="panel dash-panel">
-          <div class="panel-title">
-            <h2>Storage</h2>
-            <span id="storage-summary">FINAL CLIPS ARE NEVER DELETED AUTOMATICALLY</span>
-          </div>
-          <div id="storage-cards" class="dash-cards" aria-live="polite"></div>
-          <div class="dash-inline storage-actions">
-            <button id="storage-refresh" type="button">Refresh storage</button>
-            <button id="storage-clean-all" type="button">Clean up all eligible</button>
-          </div>
-          <p id="storage-result" class="hint" role="status" hidden></p>
-          <p class="hint">
-            Supporting files (downloads, previews, transcripts, caches) are
-            removed only after every final clip of a project is uploaded and
-            YouTube reports it processed. Final MP4 clips, project metadata
-            and upload history are kept.
-          </p>
-          <div class="table-wrap">
-            <table class="dash-table storage-table">
-              <thead>
-                <tr>
-                  <th>Project</th><th>Total</th><th>Final clips</th>
-                  <th>Supporting</th><th>Cleanup</th><th></th>
-                </tr>
-              </thead>
-              <tbody id="storage-rows"></tbody>
-            </table>
-          </div>
-        </section>
         <section class="panel dash-panel">
           <div class="panel-title">
             <h2>Activity log</h2>
@@ -480,38 +345,45 @@
         </section>
       </section>
       <section id="new-view" class="view">
-        <div class="intro">
-          <span class="eyebrow">FROM LONG FORM TO THE GOOD PART</span>
-          <h1>Find the moment.<br /><em>Make the cut.</em></h1>
-          <p>
-            Turn recordings into captioned clips. Review every pick before you
-            export.
+        <div class="page-head home-hero">
+          <span class="eyebrow">Home</span>
+          <h1 class="page-title">Turn long videos into finished clips</h1>
+          <p class="page-lede">
+            Paste a link or a file path. Chopify finds the moments worth sharing, frames
+            them and adds captions on this computer. You review everything before it is posted.
           </p>
         </div>
-        <form id="create-form" class="panel input-panel" novalidate>
-          <div class="panel-title">
-            <h2>Start with your footage</h2>
-            <span>ONE VIDEO OR A WHOLE QUEUE</span>
+        <form id="create-form" class="input-panel" novalidate aria-labelledby="create-title">
+          <h2 id="create-title" class="sr-only">Start a project</h2>
+          <div class="prompt-box">
+            <label for="sources" class="sr-only">Video URLs or local file paths</label>
+            <textarea
+              id="sources"
+              rows="2"
+              required
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="Paste a YouTube link or a file path, one per line…"
+            ></textarea>
+            <div class="prompt-toolbar">
+              <label class="inline-select" for="new-aspect">Format</label
+              ><select id="new-aspect">
+                <option value="9:16" selected>Shorts 9:16 (1080×1920, max 120 s)</option>
+                <option value="16:9">Landscape 16:9 (1920×1080)</option>
+                <option value="1:1">Square 1:1</option>
+              </select
+              ><button type="button" id="detect">Check source</button
+              ><button class="primary" type="submit">
+                Find clips <span aria-hidden="true">↗</span>
+              </button>
+            </div>
           </div>
-          <label for="sources">Video URLs or local file paths</label>
-          <textarea
-            id="sources"
-            rows="4"
-            required
-            placeholder="C:\Videos\podcast.mp4&#10;https://youtube.com/watch?v=..."
-          ></textarea>
           <p id="sources-hint" class="hint">
             One source per line. Local files stay in place. YouTube links (videos,
             Shorts, live) and direct media URLs download to their project folder.
+            Check source tells a video from a live stream or one that has not started.
           </p>
           <p id="compliance-note" class="hint compliance-note" role="note" hidden></p>
-          <div class="detect-row">
-            <button type="button" id="detect">Check source</button>
-            <span class="hint"
-              >Is it a video, a live stream, or a stream that has not started
-              yet?</span
-            >
-          </div>
           <div id="detect-result" class="detect-result" hidden>
             <p>
               <strong id="detect-label"></strong>
@@ -545,14 +417,9 @@
               </button>
             </div>
           </div>
-          <div class="form-grid">
-            <label
-              >Format<select id="new-aspect">
-                <option value="9:16" selected>Shorts 9:16 (1080×1920, max 120 s)</option>
-                <option value="16:9">Landscape 16:9 (1920×1080)</option>
-                <option value="1:1">Square 1:1</option>
-              </select></label
-            >
+          <details class="disclosure" id="create-advanced">
+            <summary>Advanced options <span class="hint">speed, compute, transcription, caption style</span></summary>
+            <div class="form-grid">
             <label
               >Speed profile<select id="new-profile">
                 <option value="balanced" selected>Balanced (recommended)</option>
@@ -600,31 +467,112 @@
                 <option>podcast</option>
               </select></label
             >
-          </div>
+            </div>
+          </details>
           <p id="processing-mode" class="hint processing-mode" aria-live="polite"></p>
-          <div class="form-bottom">
-            <span class="hint"
-              >First run downloads the speech model.<br />Clip jobs run one at a
-              time; recordings run alongside. Successful work is saved.</span
-            ><button class="primary" type="submit">
-              Find clips <span>↗</span>
-            </button>
-          </div>
+          <p class="hint">First run downloads the speech model. Clip jobs run one at a time;
+            recordings run alongside.</p>
+          <ol class="flow-steps" aria-label="How Chopify works">
+            <li><b>1</b> Import</li><li><b>2</b> Process</li><li><b>3</b> Discover</li>
+            <li><b>4</b> Review</li><li><b>5</b> Edit</li><li><b>6</b> Preview</li>
+            <li><b>7</b> Render</li><li><b>8</b> Share</li>
+          </ol>
         </form>
-        <div class="workflow">
-          <div>
-            <b>Find</b>
-            <p>Transcribe and pick complete moments.</p>
+        <section class="home-recent" aria-labelledby="home-recent-title">
+          <div class="panel-title">
+            <h2 id="home-recent-title">Recent projects</h2>
+            <button type="button" class="link" data-goto="dashboard">All projects →</button>
           </div>
-          <div>
-            <b>Refine</b>
-            <p>Correct captions. Set your framing.</p>
+          <div id="home-recent" class="home-recent-list" aria-live="polite">
+            <p class="muted">No projects yet. Paste a video above to start.</p>
           </div>
-          <div>
-            <b>Export</b>
-            <p>Choose your clips. Save MP4 + SRT.</p>
+        </section>
+        <section class="more-ways" aria-labelledby="more-ways-title">
+          <h2 id="more-ways-title" class="section-title">More ways to start</h2>
+          <details class="disclosure" id="home-live">
+            <summary>Record a live stream <span class="hint">OBS folder, SRT or a live link</span></summary>
+        <section id="live-panel" class="panel dash-panel">
+          <div class="panel-title">
+            <h2>Live sessions</h2>
+            <span id="live-summary">OBS FOLDER · SRT · DIRECT FEEDS</span>
           </div>
-        </div>
+          <form id="live-form" class="dash-settings live-form">
+            <label>Source type<select name="kind">
+                <option value="obs_folder">OBS output folder (record as MKV)</option>
+                <option value="srt">SRT (srt://host:port?mode=listener)</option>
+                <option value="url">Direct media URL or YouTube live link</option>
+              </select></label>
+            <label>Folder or address<input name="source" required
+                placeholder="D:\OBS\Recordings  or  srt://0.0.0.0:9000?mode=listener" /></label>
+            <label>Name<input name="title" maxlength="80" placeholder="GTA night stream" /></label>
+            <button type="submit">Start live session</button>
+          </form>
+          <p class="hint">Up to 5 sources at once (live sessions and videos together). A YouTube
+            link must be live now (use Find clips for videos). Chopify keeps a rolling buffer of the last 30 minutes;
+            moments marked for clips are kept until their clip is made.</p>
+          <div id="live-sessions" class="live-sessions" aria-live="polite"></div>
+        </section>
+          </details>
+          <details class="disclosure" id="home-discover">
+            <summary>Find gaming videos on YouTube <span class="hint">official YouTube Data API</span></summary>
+        <section id="discover-panel" class="panel dash-panel">
+          <div class="panel-title">
+            <h2>Discover gaming videos</h2>
+            <span id="discover-usage">OFFICIAL YOUTUBE DATA API</span>
+          </div>
+          <form id="discover-form" class="dash-settings discover-form" role="search">
+            <label>Game or keywords<input name="q" maxlength="100" placeholder="GTA 6" /></label>
+            <label class="check"><input type="checkbox" name="live" /> Live now</label>
+            <label>Order<select name="order">
+                <option value="relevance">Relevance</option>
+                <option value="date">Newest</option>
+                <option value="viewCount">Most viewed</option></select></label>
+            <label>Region<input name="region" maxlength="2" placeholder="IN" /></label>
+            <button type="submit">Search YouTube</button>
+            <button type="button" id="discover-popular">Popular gaming</button>
+          </form>
+          <p class="hint">Results come straight from YouTube and open on YouTube. "Add to list"
+            only remembers the link: Chopify never downloads YouTube videos.
+            <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">YouTube Terms of Service</a></p>
+          <p id="discover-attribution" class="discover-attribution" hidden></p>
+          <div id="discover-results" class="discover-results" aria-live="polite"></div>
+          <h3 class="ai-subtitle">Your list</h3>
+          <div id="discover-watch" class="discover-results"></div>
+        </section>
+          </details>
+          <details class="disclosure" id="home-channels">
+            <summary>Monitor channels for new videos <span class="hint">new uploads become projects</span></summary>
+          <section class="panel dash-panel">
+            <div class="panel-title">
+              <h2>Channel monitoring</h2>
+              <span id="dash-monitor-state">OFF</span>
+            </div>
+            <p class="hint">
+              New videos on these channels become projects (and live streams
+              become recordings) automatically, within the daily limit.
+              Existing videos are skipped. Clips are never uploaded
+              automatically.
+            </p>
+            <ul id="dash-channels" class="dash-list"></ul>
+            <form id="dash-channel-form" class="dash-inline">
+              <label class="sr-only" for="dash-channel-url">Channel URL</label>
+              <input
+                id="dash-channel-url"
+                placeholder="Your channel URL, or type: mine"
+                required
+              /><label class="sr-only" for="dash-channel-label">Label</label
+              ><input id="dash-channel-label" placeholder="Label (optional)" />
+              <button type="submit">Add channel</button>
+            </form>
+            <p class="hint">
+              Monitoring uses the official YouTube Data API for your own
+              connected channel only. New uploads are listed with a link;
+              nothing is downloaded.
+            </p>
+            <button id="dash-check-now" type="button">Check channels now</button>
+          </section>
+          </details>
+        </section>
       </section>
       <section id="project-view" class="view" hidden>
         <div class="project-heading">
@@ -637,6 +585,15 @@
           </div>
           <span id="status" class="status"></span>
           <span id="clip-counts" class="clip-counts" aria-live="polite" hidden></span>
+        </div>
+        <div id="next-step" class="next-step" aria-live="polite" hidden>
+          <ol id="project-steps" class="project-steps" aria-label="Project progress"></ol>
+          <div class="next-step-body">
+            <span class="eyebrow">NEXT STEP</span>
+            <strong id="next-step-title"></strong>
+            <span id="next-step-detail" class="hint"></span>
+          </div>
+          <button type="button" id="next-step-go" class="cta"></button>
         </div>
         <section id="job-status" class="job-status" aria-live="polite" hidden>
           <div>
@@ -791,6 +748,7 @@
                 <span id="output-count">0 FILES</span>
               </div>
               <div class="dash-inline">
+                <button id="share-project-open" type="button" hidden>Share &amp; export clips ↗</button>
                 <button id="autopublish-open" type="button">Auto-publish…</button>
                 <span id="autopublish-status" class="hint"></span>
               </div>
@@ -818,8 +776,16 @@
             </details>
           </div>
           <aside class="settings panel">
-            <div class="panel-title"><h2>Make it yours</h2></div>
+            <div class="panel-title"><h2>Clip settings</h2><span>THIS PROJECT</span></div>
             <form id="settings-form">
+              <label
+                >How clips are found<select name="clip_mode">
+                  <option value="story">
+                    Story-based: complete stories with a hook and payoff (AI)
+                  </option>
+                  <option value="auto">Automatic score (minimum score)</option>
+                </select></label
+              >
               <label
                 >Format<select name="aspect">
                   <option value="9:16">Shorts 9:16 (1080×1920, max 120 s)</option>
@@ -827,6 +793,30 @@
                   <option value="1:1">Square 1:1</option>
                 </select></label
               >
+              <div class="pair">
+                <label
+                  >Min seconds<input
+                    name="min_len"
+                    type="number"
+                    min="1"
+                    max="3600"
+                    value="15"
+                    required /></label
+                ><label
+                  >Max seconds<input
+                    name="max_len"
+                    type="number"
+                    min="1"
+                    max="3600"
+                    value="120"
+                    required
+                /></label>
+              </div>
+              <p class="hint" id="length-hint">
+                Shorts (9:16) never exceed 120 seconds: longer values are
+                saved as 120, and a clip that cannot be self-contained within
+                the limit is rejected instead of cut. Best length: 30-90 s.
+              </p>
               <label
                 >Framing<select name="layout">
                   <option value="single">Single frame / face tracking</option>
@@ -891,27 +881,6 @@
                   hidden
                 />
               </fieldset>
-              <p class="hint">
-                Split-screen uses 9:16. Set each speaker's horizontal position
-                for fixed-camera footage.
-              </p>
-              <div class="pair">
-                <label
-                  >Top center (0–1)<input
-                    name="center1"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01" /></label
-                ><label
-                  >Bottom center (0–1)<input
-                    name="center2"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
-                /></label>
-              </div>
               <label
                 >Caption style<select name="style">
                   <option>default</option>
@@ -934,30 +903,12 @@
                   <option value="">Use caption style</option>
                 </select></label
               >
-              <div class="pair">
-                <label
-                  >Min seconds<input
-                    name="min_len"
-                    type="number"
-                    min="1"
-                    max="3600"
-                    value="15"
-                    required /></label
-                ><label
-                  >Max seconds<input
-                    name="max_len"
-                    type="number"
-                    min="1"
-                    max="3600"
-                    value="120"
-                    required
-                /></label>
-              </div>
-              <p class="hint" id="length-hint">
-                Shorts (9:16) never exceed 120 seconds: longer values are
-                saved as 120, and a clip that cannot be self-contained within
-                the limit is rejected instead of cut. Best length: 30-90 s.
-              </p>
+              <label class="check"
+                ><input name="highlights" type="checkbox" /> Fewer, better clips
+                (AI judge + duplicate removal)</label
+              >
+              <details class="disclosure advanced-settings" id="advanced-settings">
+                <summary>Advanced settings <span class="hint">framing, search, scoring, transcription, audio</span></summary>
               <label
                 >Maximum clips (optional)<input
                   name="max_clips"
@@ -966,6 +917,27 @@
                   max="3600"
                   placeholder="All passing clips"
               /></label>
+              <p class="hint">
+                Split-screen uses 9:16. Set each speaker's horizontal position
+                for fixed-camera footage.
+              </p>
+              <div class="pair">
+                <label
+                  >Top center (0–1)<input
+                    name="center1"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01" /></label
+                ><label
+                  >Bottom center (0–1)<input
+                    name="center2"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                /></label>
+              </div>
               <label
                 >Find specific moments<select id="search-mode">
                   <option value="auto">Automatic scoring</option>
@@ -989,8 +961,7 @@
                 Semantic search needs Ollama running and a downloaded embedding
                 model.
               </p>
-              <details>
-                <summary>Transcription & scoring</summary>
+                <h3 class="sub-title">Transcription &amp; scoring</h3>
                 <label
                   >Speed profile<select name="profile">
                     <option value="balanced">Balanced</option>
@@ -1047,14 +1018,6 @@
                   </select></label
                 >
                 <label
-                  >How clips are found<select name="clip_mode">
-                    <option value="story">
-                      Story-based: complete stories with a hook and payoff (AI)
-                    </option>
-                    <option value="auto">Automatic score (minimum score)</option>
-                  </select></label
-                >
-                <label
                   >Clip length<select name="duration_mode">
                     <option value="auto">
                       Auto: keep each clip's setup and payoff
@@ -1062,11 +1025,7 @@
                     <option value="fixed">Fixed: exact discovered cut</option>
                   </select></label
                 >
-              </details>
-              <label class="check"
-                ><input name="highlights" type="checkbox" /> Fewer, better clips
-                (AI judge + duplicate removal)</label
-              >
+                <h3 class="sub-title">Audio &amp; captions</h3>
               <label class="check"
                 ><input name="hinglish_ai" type="checkbox" /> AI spelling polish
                 for Hinglish captions (slower; Roman script either way)</label
@@ -1079,9 +1038,10 @@
                 ><input name="loudnorm" type="checkbox" /> Normalize audio
                 loudness</label
               >
+              </details>
               <button class="wide" type="submit">Save settings</button>
             </form>
-            <details class="caption-details" open>
+            <details class="caption-details">
               <summary>Caption look</summary>
               <form id="caption-form">
                 <label
@@ -1240,13 +1200,13 @@
                   ><input name="emoji" type="checkbox" /> Add one emoji per
                   cue</label
                 >
-                <button class="wide primary" type="submit">
+                <button class="wide" type="submit">
                   Save caption style
                 </button>
                 <label
                   >Preset name<input
                     id="caption-preset-name"
-                    pattern="[a-zA-Z0-9_-]{1,60}"
+                    pattern="[a-zA-Z0-9_\-]{1,60}"
                     placeholder="my-look"
                 /></label>
                 <button
@@ -1262,129 +1222,452 @@
                 </p>
               </form>
             </details>
-            <details class="brand-details">
-              <summary>Create a brand preset</summary>
-              <form id="brand-form">
-                <label
-                  >Preset name<input
-                    name="name"
-                    required
-                    pattern="[a-zA-Z0-9_-]{1,60}"
-                    placeholder="my-channel" /></label
-                ><label
-                  >Font family<input name="font" value="Arial Black" required
-                /></label>
-                <div class="pair">
-                  <label
-                    >Text color<input
-                      name="color"
-                      type="color"
-                      value="#ffffff" /></label
-                  ><label
-                    >Highlight<input
-                      name="highlight"
-                      type="color"
-                      value="#ffff00"
-                  /></label>
-                </div>
-                <div class="pair">
-                  <label
-                    >Font size at 1080h<input
-                      name="font_size"
-                      type="number"
-                      min="12"
-                      max="200"
-                      value="72" /></label
-                  ><label
-                    >Bottom margin<input
-                      name="margin"
-                      type="number"
-                      min="0"
-                      max="700"
-                      value="95"
-                  /></label>
-                </div>
-                <label
-                  >Logo file path (optional)<input
-                    name="logo"
-                    placeholder="C:\Brand\logo.png" /></label
-                ><label
-                  >Logo width at 1920w<input
-                    name="logo_width"
-                    type="number"
-                    min="20"
-                    max="600"
-                    value="180" /></label
-                ><button type="submit" class="wide">Save brand preset</button>
-              </form>
-            </details>
-            <details id="youtube-panel" class="youtube-panel" open>
-              <summary>YouTube</summary>
-              <p id="yt-status" class="muted">Checking YouTube connection…</p>
-              <form id="yt-client-form" hidden>
-                <label
-                  >Google OAuth client file (Desktop app)<input
-                    name="path"
-                    placeholder="D:\path\client_secret_….json"
-                    autocomplete="off"
-                    required
-                /></label>
-                <button type="submit" class="wide">Add client file</button>
-                <p class="hint">
-                  Create it in Google Cloud Console → APIs &amp; Services →
-                  Credentials → OAuth client ID → Desktop app, with the YouTube
-                  Data API v3 enabled. Chopify stores it encrypted, outside Git.
-                </p>
-              </form>
-              <div class="yt-actions">
-                <button id="yt-connect" type="button" hidden>
-                  Connect YouTube channel
-                </button>
-                <button id="yt-disconnect" type="button" hidden>Disconnect</button>
-              </div>
-              <ul id="yt-usage" class="hint yt-usage"></ul>
-              <form id="yt-settings-form" hidden>
-                <label
-                  >Chopify limit: uploads per day<input
-                    name="max_uploads_per_day"
-                    type="number"
-                    min="0"
-                    max="1000"
-                    required
-                /></label>
-                <div class="pair">
-                  <label
-                    >YouTube upload quota (videos.insert calls/day)<input
-                      name="upload_quota_calls"
-                      type="number"
-                      min="0"
-                      max="10000000"
-                      required /></label
-                  ><label
-                    >YouTube quota for other calls (units/day)<input
-                      name="general_quota_units"
-                      type="number"
-                      min="0"
-                      max="10000000"
-                      required
-                  /></label>
-                </div>
-                <label
-                  >Default privacy<select name="privacy">
-                    <option value="private">Private</option>
-                    <option value="unlisted">Unlisted</option>
-                    <option value="public">Public</option>
-                  </select></label
-                >
-                <p class="hint">
-                  Google's defaults are 100 upload calls and 10,000 units per
-                  day per Cloud project. Change them only if Google granted
-                  your project more. Every upload attempt counts as one call.
-                </p>
-                <button type="submit" class="wide">Save upload settings</button>
-              </form>
-            </details>
+            <p class="hint settings-elsewhere">
+              Brand presets and your YouTube account are in
+              <button type="button" class="link" data-goto="settings">Settings</button>.
+            </p>
           </aside>
+        </div>
+      </section>
+      <section id="share-view" class="view" hidden>
+        <div class="page-head">
+          <span class="eyebrow">SHARE &amp; EXPORT</span>
+          <h1 class="page-title">Share &amp; Export</h1>
+          <p class="muted">
+            Publish a rendered clip to YouTube, Instagram, TikTok and X through their official
+            APIs after you review each post, or export a manual package to post yourself.
+          </p>
+        </div>
+        <div class="share-layout">
+          <section class="panel share-step" aria-labelledby="share-step1">
+            <div class="panel-title">
+              <h2 id="share-step1"><span class="step-no">1</span> Choose a clip</h2>
+              <span id="share-clip-count"></span>
+            </div>
+            <label>Project<select id="share-project">
+                <option value="">Choose a project</option></select></label>
+            <div id="share-clips" class="share-clips" role="radiogroup" aria-label="Rendered clips">
+              <p class="muted">Choose a project with rendered clips.</p>
+            </div>
+          </section>
+          <div class="share-main">
+            <section class="panel share-step" aria-labelledby="share-step2">
+              <div class="panel-title">
+                <h2 id="share-step2"><span class="step-no">2</span> Choose destinations</h2>
+                <span id="share-dest-count">NONE SELECTED</span>
+              </div>
+              <div id="share-destinations" class="share-destinations" role="group"
+                aria-label="Destinations"></div>
+              <p id="share-youtube-account" class="hint"></p>
+            </section>
+            <section class="panel share-step" aria-labelledby="share-step3">
+              <div class="panel-title">
+                <h2 id="share-step3"><span class="step-no">3</span> Post text &amp; settings</h2>
+                <span id="share-text-source"></span>
+              </div>
+              <form id="share-text-form" novalidate>
+                <label>Title<input name="title" maxlength="300" autocomplete="off" /></label>
+                <label>Caption<textarea name="caption" rows="4"></textarea></label>
+                <label>Hashtags (space separated)<input name="hashtags" autocomplete="off"
+                    placeholder="gta heist" /></label>
+                <ul id="share-counters" class="share-counters" aria-live="polite"></ul>
+              </form>
+              <div id="share-platform-settings" class="share-platform-settings"></div>
+              <p id="share-error" class="error" role="alert" hidden></p>
+              <div class="share-go">
+                <p id="share-summary" class="hint">Choose a clip and at least one destination.</p>
+                <div class="share-go-actions">
+                  <button type="button" id="share-prepare" disabled>Export packages</button>
+                  <button type="button" id="share-publish" class="primary" disabled>Publish…</button>
+                </div>
+              </div>
+            </section>
+            <section class="panel share-results-panel" aria-labelledby="share-results-title">
+              <div class="panel-title">
+                <h2 id="share-results-title">Status of this clip</h2>
+                <span>Per destination</span>
+              </div>
+              <div id="share-results" class="share-results" aria-live="polite">
+                <p class="muted">Choose a clip to see where it is prepared or published.</p>
+              </div>
+            </section>
+          </div>
+        </div>
+        <section class="panel share-history" aria-labelledby="share-history-title">
+          <div class="panel-title">
+            <h2 id="share-history-title">Upload &amp; export history</h2>
+            <span id="share-history-count"></span>
+          </div>
+          <p class="hint">
+            YouTube rows come from the upload queue. Packages are files prepared for you to
+            post; Chopify never marks them as posted. Campaign submissions are tracked in
+            <button type="button" class="link" data-goto="campaigns">Campaigns → Production</button>.
+          </p>
+          <div class="table-wrap">
+            <table class="dash-table share-history-table">
+              <thead><tr><th>When</th><th>Destination</th><th>Clip</th><th>Project</th><th>Status</th></tr></thead>
+              <tbody id="share-history"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+      <section id="settings-view" class="view" hidden>
+        <div class="page-head">
+          <span class="eyebrow">SETTINGS</span>
+          <h1 class="page-title">Settings</h1>
+          <p class="muted">
+            Accounts, AI, automation, brand presets and storage. Each project's clip
+            settings are in its Clip Studio.
+          </p>
+        </div>
+        <div class="settings-layout">
+        <nav class="settings-nav" aria-label="Settings sections">
+          <span class="settings-group">Accounts</span>
+          <button type="button" data-settings-jump="settings-youtube">YouTube account</button>
+          <button type="button" data-settings-jump="settings-publishing">Publishing accounts</button>
+          <button type="button" data-settings-jump="settings-hosting">Media hosting</button>
+          <span class="settings-group">AI</span>
+          <button type="button" data-settings-jump="ai-panel">AI providers</button>
+          <button type="button" data-settings-jump="settings-ai-usage">Usage &amp; budgets</button>
+          <span class="settings-group">Workflow</span>
+          <button type="button" data-settings-jump="settings-automation">Automation</button>
+          <button type="button" data-settings-jump="settings-processing">Processing</button>
+          <button type="button" data-settings-jump="settings-brands">Brand presets</button>
+          <span class="settings-group">System</span>
+          <button type="button" data-settings-jump="storage-panel">Storage</button>
+        </nav>
+        <div class="settings-sections">
+        <section id="settings-youtube" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-youtube-title">
+          <div class="panel-title">
+            <h2 id="settings-youtube-title">YouTube account &amp; uploads</h2>
+            <span>Official YouTube Data API</span>
+          </div>
+          <p class="section-intro">
+            Connect your channel with your own Google OAuth client. Chopify uploads a clip only
+            after you approve it, and stays inside the daily limits you set here.
+          </p>
+        <details id="youtube-panel" class="youtube-panel" open>
+          <summary>Connection and upload limits</summary>
+          <p id="yt-status" class="muted">Checking YouTube connection…</p>
+          <form id="yt-client-form" hidden>
+            <label
+              >Google OAuth client file (Desktop app)<input
+                name="path"
+                placeholder="D:\path\client_secret_….json"
+                autocomplete="off"
+                spellcheck="false"
+                required
+            /></label>
+            <button type="submit" class="wide">Add client file</button>
+            <p class="hint">
+              Create it in Google Cloud Console → APIs &amp; Services →
+              Credentials → OAuth client ID → Desktop app, with the YouTube
+              Data API v3 enabled. Chopify stores it encrypted, outside Git.
+            </p>
+          </form>
+          <div class="yt-actions">
+            <button id="yt-connect" type="button" class="primary" hidden>
+              Connect YouTube channel
+            </button>
+            <button id="yt-disconnect" type="button" hidden>Disconnect</button>
+          </div>
+          <ul id="yt-usage" class="hint yt-usage"></ul>
+          <form id="yt-settings-form" hidden>
+            <label
+              >Chopify limit: uploads per day<input
+                name="max_uploads_per_day"
+                type="number"
+                min="0"
+                max="1000"
+                required
+            /></label>
+            <div class="pair">
+              <label
+                >YouTube upload quota (videos.insert calls/day)<input
+                  name="upload_quota_calls"
+                  type="number"
+                  min="0"
+                  max="10000000"
+                  required /></label
+              ><label
+                >YouTube quota for other calls (units/day)<input
+                  name="general_quota_units"
+                  type="number"
+                  min="0"
+                  max="10000000"
+                  required
+              /></label>
+            </div>
+            <label
+              >Default privacy<select name="privacy">
+                <option value="private">Private</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="public">Public</option>
+              </select></label
+            >
+            <p class="hint">
+              Google's defaults are 100 upload calls and 10,000 units per
+              day per Cloud project. Change them only if Google granted
+              your project more. Every upload attempt counts as one call.
+            </p>
+            <button type="submit" class="wide">Save upload settings</button>
+          </form>
+        </details>
+        </section>
+        <section id="settings-publishing" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-publishing-title">
+          <div class="panel-title">
+            <h2 id="settings-publishing-title">Publishing accounts</h2>
+            <span>Instagram · TikTok · X</span>
+          </div>
+          <p class="section-intro">
+            Each platform needs your own developer app (see docs/PUBLISHING.md). Secrets are
+            stored encrypted for this Windows user (DPAPI) and never shown again; leave a
+            secret field empty to keep the saved one. Register the redirect address shown for
+            each platform in its developer console.
+          </p>
+          <div id="publishing-accounts" class="publishing-accounts" aria-live="polite"></div>
+        </section>
+        <section id="settings-hosting" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-hosting-title">
+          <div class="panel-title">
+            <h2 id="settings-hosting-title">Media hosting for Instagram</h2>
+            <span>S3-compatible storage</span>
+          </div>
+          <p class="section-intro">
+            Instagram fetches the video from a public HTTPS link. Chopify uploads only the
+            clip you publish to <strong>your</strong> S3-compatible bucket (AWS S3, Cloudflare
+            R2, Backblaze B2…) under a random name, gives Instagram a time-limited signed link
+            and deletes the copy after Instagram has processed it (at the latest after 24&nbsp;h).
+            No port is opened and nothing else is uploaded.
+          </p>
+          <form id="hosting-form" class="hosting-form" autocomplete="off"></form>
+        </section>
+        <section id="ai-panel" class="panel settings-section" data-settings-section
+          aria-labelledby="ai-panel-title">
+          <div class="panel-title">
+            <h2 id="ai-panel-title">AI providers</h2>
+            <span id="ai-summary">FREE-ONLY</span>
+          </div>
+          <p class="section-intro">
+            Keys come only from your .env file and are never shown in full. Each provider shows
+            its privacy rule for real recordings and its health.
+          </p>
+          <div id="ai-env" class="ai-env"></div>
+          <div id="ai-providers" class="ai-providers"></div>
+        </section>
+        <section id="settings-ai-usage" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-ai-usage-title">
+          <div class="panel-title">
+            <h2 id="settings-ai-usage-title">AI usage &amp; budgets</h2>
+            <span>Modes · routing · spending</span>
+          </div>
+          <form id="ai-mode-form" class="dash-settings ai-mode">
+            <label class="check"><input type="checkbox" name="free_only" /> Free-only mode
+              (unknown prices count as paid)</label>
+            <label class="check"><input type="checkbox" name="paid_calls" /> Allow paid AI calls
+              within the budgets below</label>
+            <div class="pair">
+              <label>Daily paid budget (USD)<input name="daily_paid_budget_usd" type="number"
+                  min="0" max="10000" step="0.01" inputmode="decimal" /></label>
+              <label>Monthly paid budget (USD)<input name="monthly_paid_budget_usd" type="number"
+                  min="0" max="10000" step="0.01" inputmode="decimal" /></label>
+            </div>
+            <label class="check"><input type="checkbox" name="local_fallback" /> Local fallback
+              when a cloud provider is down (never to a paid provider)</label>
+            <h3 class="sub-title">Which provider handles each task</h3>
+            <div id="ai-routes" class="ai-routes"></div>
+            <button type="submit" class="primary">Save AI settings</button>
+          </form>
+          <p id="ai-result" class="hint" role="status" hidden></p>
+          <h3 class="ai-subtitle">Usage (last 30 days)</h3>
+          <div class="table-wrap">
+            <table class="dash-table ai-usage">
+              <thead>
+                <tr>
+                  <th>Provider</th><th>Model</th><th>Capability</th><th>Requests</th>
+                  <th>Failed / blocked / limited</th><th>Audio min</th><th>Tokens in / out</th>
+                  <th>Cost</th><th>Avg latency</th><th>Free</th>
+                </tr>
+              </thead>
+              <tbody id="ai-usage-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="settings-automation" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-automation-title">
+          <div class="panel-title">
+            <h2 id="settings-automation-title">Automation</h2>
+            <span id="dash-usage"></span>
+          </div>
+          <p class="section-intro">
+            Channel monitoring turns new videos on your channels into projects within a daily
+            limit. Clips are never uploaded automatically unless you turn on auto-publish for a
+            project.
+          </p>
+          <form id="dash-settings-form" class="dash-settings">
+            <label class="check"
+              ><input name="monitor_enabled" type="checkbox" /> Monitor
+              channels</label
+            >
+            <div class="pair">
+              <label
+                >Check every (minutes)<input
+                  name="monitor_interval_minutes"
+                  type="number"
+                  min="5"
+                  max="1440"
+              /></label>
+              <label
+                >New sources per day (monitoring)<input
+                  name="max_new_sources_per_day"
+                  type="number"
+                  min="0"
+                  max="100"
+              /></label>
+            </div>
+            <label
+              >For a new video<select name="new_source_action">
+                <option value="prepare">Find clips (review first)</option>
+                <option value="all">Find clips and export</option>
+                <option value="none">Only create the project</option>
+              </select></label
+            >
+            <label class="check"
+              ><input name="record_live" type="checkbox" /> Record live
+              streams found by monitoring</label
+            >
+            <button class="wide primary" type="submit">Save automation settings</button>
+          </form>
+        </section>
+        <section id="settings-processing" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-processing-title">
+          <div class="panel-title">
+            <h2 id="settings-processing-title">Processing defaults</h2>
+            <span>Every new project</span>
+          </div>
+          <p class="section-intro">
+            Defaults for new projects and for jobs after a restart. Clip length, framing,
+            captions and rendering are set per project in Clip Studio → Clip settings; pause or
+            resume the processing queue on the Projects page.
+          </p>
+          <div class="dash-settings">
+            <label
+              >New project format<select name="aspect" form="dash-settings-form">
+                <option>9:16</option>
+                <option>16:9</option>
+                <option>1:1</option>
+              </select></label
+            >
+            <label class="check"
+              ><input name="resume_after_restart" type="checkbox" form="dash-settings-form" /> Resume
+              interrupted jobs when Studio starts</label
+            >
+            <button type="submit" class="primary" form="dash-settings-form">Save processing defaults</button>
+          </div>
+        </section>
+        <section id="settings-brands" class="panel settings-section" data-settings-section
+          aria-labelledby="settings-brands-title">
+          <div class="panel-title">
+            <h2 id="settings-brands-title">Brand presets</h2>
+            <span>Used by every project</span>
+          </div>
+          <p class="section-intro">A brand preset sets caption font, colours and an optional logo. Choose it
+            under Brand preset in a project's clip settings. Caption looks saved from a project
+            appear there too.</p>
+        <details class="brand-details disclosure">
+          <summary>Create a brand preset</summary>
+          <form id="brand-form">
+            <label
+              >Preset name<input
+                name="name"
+                required
+                pattern="[a-zA-Z0-9_\-]{1,60}"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="my-channel…" /></label
+            ><label
+              >Font family<input name="font" value="Arial Black" required autocomplete="off"
+            /></label>
+            <div class="pair">
+              <label
+                >Text color<input
+                  name="color"
+                  type="color"
+                  value="#ffffff" /></label
+              ><label
+                >Highlight<input
+                  name="highlight"
+                  type="color"
+                  value="#ffff00"
+              /></label>
+            </div>
+            <div class="pair">
+              <label
+                >Font size at 1080h<input
+                  name="font_size"
+                  type="number"
+                  min="12"
+                  max="200"
+                  value="72" /></label
+              ><label
+                >Bottom margin<input
+                  name="margin"
+                  type="number"
+                  min="0"
+                  max="700"
+                  value="95"
+              /></label>
+            </div>
+            <label
+              >Logo file path (optional)<input
+                name="logo"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="C:\Brand\logo.png" /></label
+            ><label
+              >Logo width at 1920w<input
+                name="logo_width"
+                type="number"
+                min="20"
+                max="600"
+                value="180" /></label
+            ><button type="submit" class="wide primary">Save brand preset</button>
+          </form>
+        </details>
+        </section>
+        <section id="storage-panel" class="panel settings-section" data-settings-section
+          aria-labelledby="storage-panel-title">
+          <div class="panel-title">
+            <h2 id="storage-panel-title">Storage</h2>
+            <span id="storage-summary">FINAL CLIPS ARE NEVER DELETED AUTOMATICALLY</span>
+          </div>
+          <div id="storage-cards" class="dash-cards" aria-live="polite"></div>
+          <div class="dash-inline storage-actions">
+            <button id="storage-refresh" type="button">Refresh storage</button>
+            <button id="storage-clean-all" type="button">Clean up all eligible</button>
+          </div>
+          <p id="storage-result" class="hint" role="status" hidden></p>
+          <p class="hint">
+            Supporting files (downloads, previews, transcripts, caches) are
+            removed only after every final clip of a project is uploaded and
+            YouTube reports it processed. Final MP4 clips, project metadata
+            and upload history are kept.
+          </p>
+          <div class="table-wrap">
+            <table class="dash-table storage-table">
+              <thead>
+                <tr>
+                  <th>Project</th><th>Total</th><th>Final clips</th>
+                  <th>Supporting</th><th>Cleanup</th><th><span class="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="storage-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        </div>
         </div>
       </section>
       <footer>
@@ -1468,6 +1751,18 @@
           <div class="dialog-actions">
             <button value="cancel" id="app-dialog-cancel" type="submit" formnovalidate>Cancel</button>
             <button value="ok" id="app-dialog-ok" type="submit">OK</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="publish-review" class="delete-dialog publish-review" aria-labelledby="publish-review-title">
+        <form method="dialog" id="publish-review-form">
+          <h2 id="publish-review-title">Publish this clip?</h2>
+          <p id="publish-review-clip" class="hint"></p>
+          <div id="publish-review-body"></div>
+          <p id="publish-review-error" class="error" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button value="cancel" type="submit" formnovalidate>Cancel</button>
+            <button value="publish" type="submit" id="publish-review-go" class="primary">Publish</button>
           </div>
         </form>
       </dialog>

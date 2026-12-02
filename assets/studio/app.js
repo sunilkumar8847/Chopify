@@ -521,6 +521,7 @@ function updateBrands(selected = "") {
 }
 async function refreshProjects() {
   const result = await api("/api/projects");
+  state.projectsById = Object.fromEntries(result.projects.map((p) => [p.id, p]));
   $("#project-count").textContent = result.projects.length;
   renderSourceSlots(result.scheduler);
   const markup = result.projects.length
@@ -536,6 +537,56 @@ async function refreshProjects() {
     $("#projects").innerHTML = markup;
     state.projectMarkup = markup;
   }
+  renderHomeRecent(result.projects);
+}
+// Project thumbnails: a YouTube source whose details Chopify already read
+// (so the video exists) shows the video's own thumbnail from YouTube's image
+// server, like Discover; anything else, or a thumbnail that fails to load,
+// shows the project's initial on a tile.
+function youtubeId(source) {
+  const match = String(source || "").match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/);
+  return match ? match[1] : null;
+}
+function projectThumb(p, title, tone = "") {
+  const initial = (String(title || "").replace(/^[^\p{L}\p{N}]+/u, "")[0] || "#").toUpperCase();
+  const meta = p.source_meta || state.projectsById?.[p.id]?.source_meta || {};
+  const id = meta.title ? youtubeId(meta.url || p.source) : null;
+  const img = id
+    ? `<img data-thumb src="https://i.ytimg.com/vi/${id}/mqdefault.jpg" alt="" loading="lazy" width="320" height="180" referrerpolicy="no-referrer">`
+    : "";
+  return `<span class="proj-tile" data-tone="${tone}" aria-hidden="true"><span class="proj-initial">${escapeHTML(initial)}</span>${img}</span>`;
+}
+document.addEventListener(
+  "error",
+  (event) => {
+    if (event.target instanceof HTMLImageElement && event.target.hasAttribute("data-thumb")) event.target.remove();
+  },
+  true,
+);
+// Home: the most recent projects with their state and one way in.
+function renderHomeRecent(list) {
+  const recent = [...list]
+    .sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0))
+    .slice(0, 6);
+  const markup = recent.length
+    ? recent
+        .map((p) => {
+          const tone = ["failed", "interrupted"].includes(p.status)
+            ? "bad"
+            : ["queued", "running"].includes(p.status)
+              ? "live"
+              : p.status === "complete"
+                ? "done"
+                : "";
+          const title = p.display_title || projectName(p.source || p.id);
+          return `<button type="button" class="recent-card ${tone}" data-dash-open="${escapeHTML(p.id)}">${projectThumb(p, title, tone)}<span class="recent-text"><strong>${escapeHTML(title)}</strong><small>${escapeHTML(p.status_label || `${p.status} · ${p.stage}`)}</small></span><span class="recent-open" aria-hidden="true">Open →</span></button>`;
+        })
+        .join("")
+    : '<p class="muted">No projects yet. Paste a video above to start.</p>';
+  if (state.homeMarkup !== markup) {
+    $("#home-recent").innerHTML = markup;
+    state.homeMarkup = markup;
+  }
 }
 async function selectProject(id) {
   state.id = id;
@@ -546,12 +597,8 @@ async function selectProject(id) {
   state.captionKey = "";
   state.previewFile = null;
   state.pendingPreview = null;
-  $("#new-view").hidden = true;
-  $("#dashboard-view").hidden = true;
-  $("#campaigns-view").hidden = true;
-  state.view = "project";
+  showView("project");
   if (location.hash) history.replaceState(null, "", location.pathname);
-  $("#project-view").hidden = false;
   const detail = await api(`/api/projects/${id}`);
   if (state.id !== id) return;
   state.detail = detail;
@@ -571,6 +618,7 @@ function updateStatus(detail) {
       : "";
   $("#status").textContent =
     `${detail.status_label || `${detail.project.status} · ${detail.project.stage}`}${progressText}`;
+  $("#status").className = `status status-${detail.busy ? "running" : detail.project.status || "new"}`;
   renderClipCounts(detail);
   const errors = detail.render_errors || [];
   const error =
@@ -610,7 +658,93 @@ function updateStatus(detail) {
     "#settings-form input, #settings-form select, #candidates input, #transcript-words input, #caption-form input, #caption-form select, #caption-presets button",
   ))
     el.disabled = detail.busy;
+  renderNextStep(detail);
 }
+// Where this project is in the workflow and the one thing to do next.
+const PROJECT_STEPS = ["Import", "Process", "Discover", "Review", "Render", "Share"];
+function renderNextStep(detail) {
+  const box = $("#next-step");
+  if (!detail?.project || !detail.candidates) {
+    box.hidden = true;
+    return;
+  }
+  const finals = (detail.files || []).filter(
+    (f) => f.kind === "clips" && f.name.endsWith(".mp4"),
+  );
+  const candidates = detail.candidates.length;
+  const done = [
+    true,
+    !!detail.transcript,
+    candidates > 0,
+    candidates > 0 && (state.selected?.size || 0) > 0 && (finals.length > 0 || detail.busy),
+    finals.length > 0,
+    finals.some((f) => uploadFor(f.name)),
+  ];
+  const current = done.indexOf(false);
+  $("#project-steps").innerHTML = PROJECT_STEPS.map(
+    (name, i) =>
+      `<li class="${done[i] ? "done" : i === current ? "current" : ""}"${i === current ? ' aria-current="step"' : ""}>${escapeHTML(name)}</li>`,
+  ).join("");
+  const status = detail.project.status;
+  const review = (detail.render_errors || []).filter((e) => e.needs_review).length;
+  const reviewText = review ? ` ${review} story clip(s) need review (see the error above).` : "";
+  let title, text, label = "", action = null;
+  if (detail.recording_active) {
+    title = "Recording the live stream";
+    text = "Clips can be found when the recording is finalized.";
+  } else if (detail.busy) {
+    title = "Chopify is working on this project";
+    text = detail.activity?.current || "You can leave this page; work continues in the background.";
+  } else if (["failed", "interrupted"].includes(status)) {
+    title = "The last job stopped";
+    text = "Read the problem above, change what it suggests, then try again.";
+    label = "Try again";
+    action = async () => {
+      await api(`/api/projects/${state.id}/retry`, {});
+      notice("Queued again. Finished stages are reused.");
+      await selectProject(state.id);
+    };
+  } else if (!detail.transcript) {
+    title = "Find clips in this video";
+    text = "Chopify transcribes the source and picks complete moments.";
+    label = "Find clips";
+    action = () => run("prepare");
+  } else if (!candidates) {
+    title = "No clips found yet";
+    text = "Change the clip settings (length, mode or Advanced settings), then find clips again.";
+    label = "Open clip settings";
+    action = () => {
+      $(".settings").scrollIntoView({ block: "start", behavior: "smooth" });
+      $("#settings-form").elements.clip_mode.focus({ preventScroll: true });
+    };
+  } else if (!finals.length) {
+    title = `Review ${candidates} candidate${candidates === 1 ? "" : "s"}, then export`;
+    text = `Watch, adjust times and titles, preview, then press Export selected.${reviewText}`;
+    label = "Review candidates";
+    action = () => {
+      setTab("clips");
+      $("#clip-panel").scrollIntoView({ block: "start", behavior: "smooth" });
+    };
+  } else {
+    title = `${finals.length} clip${finals.length === 1 ? "" : "s"} ready to share`;
+    text = `Upload to YouTube or prepare Instagram, TikTok and X packages.${reviewText}`;
+    label = "Share & export";
+    action = () => showShare(state.id);
+  }
+  $("#next-step-title").textContent = title;
+  $("#next-step-detail").textContent = text;
+  const go = $("#next-step-go");
+  go.hidden = !action;
+  go.textContent = label;
+  state.nextAction = action;
+  box.hidden = false;
+}
+$("#next-step-go").addEventListener(
+  "click",
+  safe(async () => {
+    if (state.nextAction) await state.nextAction();
+  }),
+);
 function renderActivity(detail) {
   const activity = detail.activity;
   const box = $("#job-status");
@@ -1006,6 +1140,8 @@ function renderDetail() {
     options = p.options;
   $("#project-id").textContent = `PROJECT / ${p.id}`;
   $("#project-title").textContent = state.detail?.display_title || projectName(p.source);
+  if (state.view === "project")
+    setCrumbs([{ label: "Projects", goto: "dashboard" }, { label: $("#project-title").textContent }]);
   $("#project-source").textContent = p.source;
   const player = $("#source-player");
   const hint = $("#player-hint");
@@ -1074,7 +1210,7 @@ function renderDetail() {
           const i = start + offset;
           const rank = Number.isFinite(Number(c.rank)) ? Number(c.rank) : i + 1;
           const duration = Number(c.duration ?? c.end - c.start);
-          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta">#${rank} · ${Number(c.overall).toFixed(1)}/10 · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div>${breakdownLine(c)}<div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))}${Array.isArray(c.boundaries.original) && c.boundaries.original.length === 2 ? ` (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})` : ""}</p>` : ""}</details></div><button data-play="${i}">▶ Watch</button></article>`;
+          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta"><span class="score-pill" data-tier="${Number(c.overall) >= 8 ? "strong" : Number(c.overall) >= 6.5 ? "good" : "weak"}">${Number(c.overall).toFixed(1)}/10</span> #${rank} · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div>${breakdownLine(c)}<div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))}${Array.isArray(c.boundaries.original) && c.boundaries.original.length === 2 ? ` (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})` : ""}</p>` : ""}</details></div><button type="button" data-play="${i}">▶ Watch</button></article>`;
         })
         .join("")
     : '<p class="muted">Find clips to see candidates here. You can adjust selection and timing before export.</p>';
@@ -1135,12 +1271,15 @@ function renderOutputs(detail) {
   $("#legacy-captions").hidden = !(detail.legacy_captions || []).length;
   const finals = videos.filter((f) => f.kind === "clips");
   $("#clip-tools").hidden = !finals.length;
+  $("#share-project-open").hidden = !finals.length;
   const cleaned = detail.project.storage?.cleaned_at;
   $("#cleaned-note").hidden = !cleaned;
   if (cleaned)
     $("#cleaned-note").textContent = `Supporting files were cleaned up after upload (${formatSize(detail.project.storage.bytes_freed)} freed). The final clips below are kept; Find clips again to make new ones.`;
   $("#outputs").className = videos.length ? "output-grid" : "";
-  $("#outputs").innerHTML = videos.length
+  // Re-render only on a real change: polling must not replace a button
+  // between mouse down and up (the click would be lost) or clear checkboxes.
+  const markup = videos.length
     ? videos
         .map((file) => {
           const stem = file.name.slice(0, -4),
@@ -1156,14 +1295,20 @@ function renderOutputs(detail) {
               ? `<label class="check clip-pick"><input type="checkbox" data-clip-select="${escapeHTML(file.name)}" aria-label="Select ${escapeHTML(file.name)} for deletion"> Select</label>`
               : "";
           const playing = state.previewFile?.url === file.url ? " playing" : "";
+          const poster = related.find((f) => f.name.endsWith(".png"));
           const del =
             file.kind === "clips"
               ? `<button type="button" data-delete-clip="${escapeHTML(file.name)}">Delete…</button>`
               : "";
-          return `<article class="output-card${playing}" data-file-url="${escapeHTML(file.url)}"><button type="button" class="output-play" data-load-file="${escapeHTML(file.url)}">▶ Play in player</button><div class="output-info">${pick}<p>${escapeHTML(file.kind === "previews" ? "DRAFT · " : "EXPORT · ")}${escapeHTML(stem)}</p><div class="output-links"><a href="${encodeURI(file.url)}" download>MP4 ↓</a>${related.map((f) => `<a href="${encodeURI(f.url)}" download>${f.name.endsWith(".srt") ? "SRT" : f.name.endsWith(".png") ? "POSTER" : "METADATA"} ↓</a>`).join("")}</div>${file.kind === "clips" ? publishControl(file.name) : ""}${del}</div></article>`;
+          return `<article class="output-card${playing}" data-file-url="${escapeHTML(file.url)}"><button type="button" class="output-play" data-load-file="${escapeHTML(file.url)}" aria-label="Play in player: ${escapeHTML(stem)}">${poster ? `<img src="${encodeURI(poster.url)}" alt="" loading="lazy" width="270" height="360">` : ""}<span class="play-label">▶ Play in player</span></button><div class="output-info">${pick}<p>${escapeHTML(file.kind === "previews" ? "DRAFT · " : "EXPORT · ")}${escapeHTML(stem)}</p><div class="output-links"><a href="${encodeURI(file.url)}" download>MP4 ↓</a>${related.map((f) => `<a href="${encodeURI(f.url)}" download>${f.name.endsWith(".srt") ? "SRT" : f.name.endsWith(".png") ? "POSTER" : "METADATA"} ↓</a>`).join("")}</div>${file.kind === "clips" ? publishControl(file.name) : ""}${file.kind === "clips" ? `<button type="button" data-share-clip="${escapeHTML(file.name)}">Share &amp; export…</button>` : ""}${del}</div></article>`;
         })
         .join("")
     : '<p class="muted">Choose candidates and make a preview or export.</p>';
+  const box = $("#outputs");
+  if (state.outputsMarkup !== markup || !box.firstElementChild) {
+    box.innerHTML = markup;
+    state.outputsMarkup = markup;
+  }
 }
 async function saveCandidates(showNotice = true) {
   if (!state.detail.candidates.length)
@@ -1197,17 +1342,65 @@ async function run(action, preview = false) {
   );
   await refreshProjects();
 }
-$("#new-project").addEventListener("click", () => {
+// ------------------------------------------------------------ navigation
+// One function shows a view: Home (#new-view), a project's Clip Studio,
+// Projects (#dashboard-view), Campaigns, Share & Export and Settings.
+const VIEWS = {
+  new: "#new-view",
+  project: "#project-view",
+  dashboard: "#dashboard-view",
+  campaigns: "#campaigns-view",
+  share: "#share-view",
+  settings: "#settings-view",
+};
+const NAV_FOR = { new: "home", dashboard: "dashboard", campaigns: "campaigns",
+  share: "share", settings: "settings", project: "project" };
+// Breadcrumb in the top bar: where you are, and one click back up.
+const CRUMB_LABELS = { new: "Home", dashboard: "Projects", campaigns: "Campaigns",
+  share: "Share & Export", settings: "Settings" };
+function setCrumbs(items) {
+  const markup = `<ol>${items
+    .map((item, i) =>
+      i === items.length - 1 || !item.goto
+        ? `<li><span aria-current="${i === items.length - 1 ? "page" : "false"}">${escapeHTML(item.label)}</span></li>`
+        : `<li><button type="button" data-goto="${escapeHTML(item.goto)}"${item.arg ? ` data-goto-arg="${escapeHTML(item.arg)}"` : ""}>${escapeHTML(item.label)}</button></li>`)
+    .join("")}</ol>`;
+  const box = $("#breadcrumb");
+  if (box.innerHTML !== markup) box.innerHTML = markup;
+}
+function showView(name) {
+  const changed = state.view !== name;
+  state.view = name;
+  document.body.dataset.view = name;
+  for (const [key, selector] of Object.entries(VIEWS)) $(selector).hidden = key !== name;
+  for (const item of document.querySelectorAll("[data-nav]")) {
+    const on = item.dataset.nav === NAV_FOR[name];
+    item.classList.toggle("active", on);
+    if (on) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
+  if (name === "new") setCrumbs([{ label: "Home" }]);
+  else if (name === "project") setCrumbs([{ label: "Projects", goto: "dashboard" }, { label: $("#project-title").textContent || "Project" }]);
+  else setCrumbs([{ label: "Home", goto: "home" }, { label: CRUMB_LABELS[name] || name }]);
+  if (changed) window.scrollTo(0, 0);
+}
+async function showHome(focus = false) {
   state.id = null;
-  state.view = "new";
+  showView("new");
   if (location.hash) history.replaceState(null, "", location.pathname);
-  $("#new-view").hidden = false;
-  $("#project-view").hidden = true;
-  $("#dashboard-view").hidden = true;
-  $("#campaigns-view").hidden = true;
-  $("#sources").focus();
-  refreshProjects().catch((e) => notice(e.message, true));
+  if (focus) $("#sources").focus();
+  await refreshProjects();
+  await loadOverview();
+}
+function goto(name, ...args) {
+  const go = { home: showHome, dashboard: showDashboard, campaigns: showCampaigns,
+    share: showShare, settings: showSettings }[name];
+  return go ? go(...args) : null;
+}
+$("#new-project").addEventListener("click", () => {
+  showHome(true).catch((e) => notice(e.message, true));
 });
+$("#open-home").addEventListener("click", safe(() => showHome()));
 $("#projects").addEventListener(
   "click",
   safe(async (event) => {
@@ -1694,9 +1887,14 @@ setInterval(async () => {
         }
       }
     }
-    $("#connection").textContent = "● Local session";
+    const conn = $("#connection");
+    if (conn.classList.contains("offline") || !conn.querySelector(".dot")) {
+      conn.classList.remove("offline");
+      conn.innerHTML = '<span class="dot"></span> Local session';
+    }
     $("#connection-banner").hidden = true;
   } catch (error) {
+    $("#connection").classList.add("offline");
     $("#connection").textContent = "Connection lost · restart Studio";
     const banner = $("#connection-banner");
     banner.hidden = false;
@@ -1708,11 +1906,18 @@ setInterval(async () => {
     polling = false;
   }
 }, 2000);
+async function route() {
+  const hash = location.hash;
+  if (hash === "#dashboard" || hash === "#projects") await showDashboard();
+  else if (hash.startsWith("#campaigns")) await showCampaigns();
+  else if (hash.startsWith("#share")) await showShare(hash.split("/")[1] || null);
+  else if (hash.startsWith("#settings")) await showSettings();
+  else if (state.view !== "project") await showHome();
+}
 safe(async () => {
   await config();
   await refreshProjects();
-  if (location.hash === "#dashboard") await showDashboard();
-  else if (location.hash.startsWith("#campaigns")) await showCampaigns();
+  await route();
 })();
 
 /* ------------------------------------------------------------------ YouTube
@@ -1873,10 +2078,11 @@ function showPublishState(entry) {
   $("#publish-retry").hidden = !["failed", "quota_wait"].includes(entry.state);
   $("#publish-cancel").hidden = !["draft", "queued", "failed", "quota_wait"].includes(entry.state);
 }
-async function openPublish(name, regenerate = false) {
+// The one YouTube upload dialog, from a project's clips or from Share & Export.
+async function openPublish(name, regenerate = false, projectId = state.id) {
   if (!state.youtube) await loadYouTube();
   notice(regenerate ? "Writing title and description…" : "Preparing metadata…");
-  const entry = await api(`/api/projects/${state.id}/publish`, { clip: name, regenerate });
+  const entry = await api(`/api/projects/${projectId}/publish`, { clip: name, regenerate });
   fillPublishForm(entry);
   showPublishState(entry);
   const dialog = $("#publish-dialog");
@@ -1888,9 +2094,18 @@ $("#outputs").addEventListener(
   safe(async (event) => {
     const button = event.target.closest("[data-publish]");
     if (button) await openPublish(button.dataset.publish);
+    const share = event.target.closest("[data-share-clip]");
+    if (share) await showShare(state.id, share.dataset.shareClip);
   }),
 );
+$("#share-project-open").addEventListener(
+  "click",
+  safe(() => showShare(state.id)),
+);
 $("#publish-close").addEventListener("click", () => $("#publish-dialog").close());
+$("#publish-dialog").addEventListener("close", () => {
+  if (state.view === "share") refreshShare().catch(() => {});
+});
 $("#publish-regenerate").addEventListener(
   "click",
   safe(async () => {
@@ -2029,9 +2244,7 @@ function renderOverview(data) {
     dashCard("New sources today", `${data.usage.new_sources}/${data.usage.limit}`, "from channel monitoring"),
   ].join("");
   $("#dash-project-count").textContent = `${rows.length} PROJECT${rows.length === 1 ? "" : "S"}`;
-  $("#dash-rows").innerHTML = rows.length
-    ? rows.map(dashRow).join("")
-    : `<tr><td colspan="9" class="muted">No projects yet. Add sources under New project or monitor a channel.</td></tr>`;
+  renderDashRows();
   const pausedP = data.jobs.paused.process;
   const pausedU = data.jobs.paused.uploads;
   const pp = $("#dash-pause-processing");
@@ -2081,7 +2294,7 @@ function renderOverview(data) {
     : `<li class="muted">No channels monitored.</li>`;
   $("#dash-usage").textContent = `${data.usage.left} NEW SOURCES LEFT TODAY`;
   const form = $("#dash-settings-form");
-  if (!form.contains(document.activeElement)) {
+  if (!form.contains(document.activeElement) && document.activeElement?.form !== form) {
     for (const input of form.elements) {
       if (!input.name) continue;
       const value = input.name === "aspect" ? s.new_project_options?.aspect || "9:16" : s[input.name];
@@ -2100,6 +2313,68 @@ function renderOverview(data) {
     : `<li class="muted">Nothing has happened yet.</li>`;
   updateDashBadge(data);
 }
+// Projects: search, status filter and sort happen in the page (no request).
+const DASH_FILTERS = {
+  all: () => true,
+  active: (p) => p.busy || ["queued", "running", "recording"].includes(p.status),
+  review: (p) => p.status === "review",
+  complete: (p) => p.status === "complete",
+  attention: (p) => ["failed", "interrupted", "cancelled"].includes(p.status),
+};
+const DASH_SORTS = {
+  updated: (a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0),
+  created: (a, b) => (b.created || 0) - (a.created || 0),
+  title: (a, b) => dashName(a).localeCompare(dashName(b), undefined, { sensitivity: "base" }),
+  clips: (a, b) => (b.clips || 0) - (a.clips || 0),
+};
+function renderDashRows() {
+  const rows = state.overview?.projects || [];
+  const query = $("#dash-search").value.trim().toLowerCase();
+  const filter = DASH_FILTERS[$("#dash-filter").value] || DASH_FILTERS.all;
+  const shown = rows
+    .filter((p) => filter(p) && (!query || [dashName(p), p.title, p.source, p.id].some((v) => String(v || "").toLowerCase().includes(query))))
+    .sort(DASH_SORTS[$("#dash-sort").value] || DASH_SORTS.updated);
+  $("#dash-result-count").textContent = rows.length && shown.length !== rows.length ? `${shown.length} of ${rows.length} shown` : "";
+  const markup = !rows.length
+    ? `<tr><td colspan="9" class="muted">No projects yet. Paste a video on Home or monitor a channel to start one.</td></tr>`
+    : shown.length
+      ? shown.map(dashRow).join("")
+      : `<tr><td colspan="9" class="muted">No projects match. Clear the search or choose another status.</td></tr>`;
+  if (state.dashMarkup !== markup) {
+    $("#dash-rows").innerHTML = markup;
+    state.dashMarkup = markup;
+  }
+}
+// Projects as a grid of cards (default) or as the detailed table.
+function setDashLayout(layout) {
+  const grid = layout !== "list";
+  $("#dash-projects").classList.toggle("is-grid", grid);
+  for (const b of document.querySelectorAll("[data-dash-layout]"))
+    b.setAttribute("aria-pressed", String((b.dataset.dashLayout === "grid") === grid));
+  try {
+    localStorage.setItem("chopify.dashLayout", grid ? "grid" : "list");
+  } catch {}
+}
+for (const b of document.querySelectorAll("[data-dash-layout]"))
+  b.addEventListener("click", () => setDashLayout(b.dataset.dashLayout));
+let savedDashLayout = "grid";
+try {
+  savedDashLayout = localStorage.getItem("chopify.dashLayout") || "grid";
+} catch {}
+setDashLayout(savedDashLayout);
+for (const id of ["#dash-search", "#dash-filter", "#dash-sort"])
+  $(id).addEventListener(id === "#dash-search" ? "input" : "change", () => renderDashRows());
+// The project's name as Home and the sidebar show it (your own title when you
+// renamed it); the source title stays available as a tooltip.
+function dashName(p) {
+  return String(p.display_title || p.title || p.source || p.id);
+}
+function projectTone(status) {
+  if (["failed", "interrupted", "cancelled"].includes(status)) return "bad";
+  if (["queued", "running", "recording"].includes(status)) return "live";
+  if (status === "complete") return "done";
+  return status === "review" ? "review" : "";
+}
 function dashRow(p) {
   const stages = STAGES.map((stage) => {
     const status = p.pipeline[stage];
@@ -2108,13 +2383,15 @@ function dashRow(p) {
       extra = `<progress class="mini-bar" max="100" value="${Math.round(p.progress.fraction * 100)}" title="${escapeHTML(p.progress.detail || "")}">${Math.round(p.progress.fraction * 100)}%</progress>`;
     if (stage === "render" && p.clips)
       extra = `<small>${p.clips}${p.legacy_captions ? ` · ${p.legacy_captions} need re-export for Hinglish captions` : ""}</small>`;
-    return `<td><i class="stage-dot ${status}" title="${stage}: ${STAGE_WORDS[status] || status}"></i><span class="sr-only">${stage}: ${STAGE_WORDS[status] || status}</span>${extra}</td>`;
+    return `<td data-label="${escapeHTML(stage)}"><i class="stage-dot ${status}" title="${stage}: ${STAGE_WORDS[status] || status}"></i><span class="sr-only">${stage}: ${STAGE_WORDS[status] || status}</span>${extra}</td>`;
   }).join("");
   const canRetry = ["failed", "interrupted", "cancelled"].includes(p.status);
   const diagnosis = p.diagnosis
     ? `<div class="dash-diagnosis"><strong>Failed at ${escapeHTML(p.diagnosis.stage)}:</strong> ${escapeHTML(p.diagnosis.problem)} <span>${escapeHTML(p.diagnosis.advice)}</span></div>`
     : "";
-  return `<tr class="${canRetry ? "row-bad" : ""}"><th scope="row"><button type="button" class="link dash-name" data-dash-open="${escapeHTML(p.id)}">${escapeHTML(p.title || p.source || p.id)}</button><small class="muted">${escapeHTML(p.id)} · ${escapeHTML(relTime(p.updated))}</small>${diagnosis}</th>${stages}<td><span class="status-chip status-${escapeHTML(p.status)}">${escapeHTML(p.status)}</span><small class="muted">${escapeHTML(p.stage || "")}</small></td><td class="dash-actions">${canRetry ? `<button type="button" data-dash-retry="${escapeHTML(p.id)}">Retry</button>` : ""}${p.busy ? `<button type="button" data-dash-cancel="${escapeHTML(p.id)}">Cancel</button>` : ""}</td></tr>`;
+  const name = dashName(p);
+  const source = p.title && p.title !== name ? ` title="Source: ${escapeHTML(p.title)}"` : "";
+  return `<tr class="${canRetry ? "row-bad" : ""}"><th scope="row"><div class="proj-cell">${projectThumb(p, name, projectTone(p.status))}<div class="proj-text"><button type="button" class="link dash-name" data-dash-open="${escapeHTML(p.id)}"${source}>${escapeHTML(name)}</button><small class="muted">${escapeHTML(p.id)} · ${escapeHTML(relTime(p.updated))}${p.clips ? ` · <span class="proj-clips">${p.clips} clip${p.clips === 1 ? "" : "s"}</span>` : ""}</small>${diagnosis}</div></div></th>${stages}<td><span class="status-chip status-${escapeHTML(p.status)}">${escapeHTML(p.status)}</span><small class="muted">${escapeHTML(p.stage || "")}</small></td><td class="dash-actions">${canRetry ? `<button type="button" data-dash-retry="${escapeHTML(p.id)}">Retry</button>` : ""}${p.busy ? `<button type="button" data-dash-cancel="${escapeHTML(p.id)}">Cancel</button>` : ""}</td></tr>`;
 }
 function updateDashBadge(data) {
   const bad = data.projects.filter((p) => ["failed", "interrupted"].includes(p.status)).length;
@@ -2122,10 +2399,19 @@ function updateDashBadge(data) {
   badge.hidden = !bad;
   badge.textContent = bad ? String(bad) : "";
 }
+// The overview feeds Projects (pipeline, jobs, uploads, activity), Home
+// (channel monitoring) and Settings (automation). Each view also loads its
+// own panels: Home the live sessions and video discovery, Settings AI and
+// storage.
 async function loadOverview() {
   renderOverview(await api("/api/overview"));
-  await loadLive().catch((error) => notice(`Live sessions unavailable: ${error.message}`, true));
-  await loadWatchlist().catch(() => {});
+  state.overviewAt = Date.now();
+  if (state.view === "new") {
+    await loadLive().catch((error) => notice(`Live sessions unavailable: ${error.message}`, true));
+    await loadWatchlist().catch(() => {});
+  }
+}
+async function loadSettingsPanels() {
   await loadAI().catch((error) => aiShow(`AI settings unavailable: ${error.message}`, true));
   await loadStorage().catch((error) =>
     showStorageResult(`Storage information unavailable: ${error.message}`, true),
@@ -2133,16 +2419,57 @@ async function loadOverview() {
 }
 async function showDashboard() {
   if (location.hash !== "#dashboard") history.replaceState(null, "", "#dashboard");
-  state.view = "dashboard";
   state.id = null;
-  $("#new-view").hidden = true;
-  $("#project-view").hidden = true;
-  $("#dashboard-view").hidden = false;
-  $("#campaigns-view").hidden = true;
+  showView("dashboard");
   await loadOverview();
   await refreshProjects();
 }
-$("#open-dashboard").addEventListener("click", safe(showDashboard));
+// Settings show one section at a time (side navigation); every section and
+// control stays in the page, and #settings/<section> links straight to one.
+function settingsSection(id = null) {
+  const sections = [...document.querySelectorAll("[data-settings-section]")];
+  const target =
+    sections.find((s) => s.id === id) ||
+    sections.find((s) => s.id === state.settingsSection) ||
+    sections[0];
+  state.settingsSection = target.id;
+  for (const s of sections) s.hidden = s !== target;
+  let label = "";
+  for (const b of document.querySelectorAll("[data-settings-jump]")) {
+    const on = b.dataset.settingsJump === target.id;
+    if (on) {
+      b.setAttribute("aria-current", "true");
+      label = b.textContent.trim();
+    } else b.removeAttribute("aria-current");
+  }
+  const hash = `#settings/${target.id}`;
+  if (state.view === "settings" && location.hash !== hash) history.replaceState(null, "", hash);
+  if (state.view === "settings")
+    setCrumbs([{ label: "Home", goto: "home" }, { label: "Settings", goto: "settings" }, { label }]);
+  return target;
+}
+async function showSettings(section = null) {
+  if (!location.hash.startsWith("#settings")) history.replaceState(null, "", "#settings");
+  state.id = null;
+  showView("settings");
+  settingsSection(section || location.hash.split("/")[1] || null);
+  await Promise.all([
+    loadOverview(),
+    loadSettingsPanels(),
+    loadYouTube().catch((error) => notice(`YouTube status unavailable: ${error.message}`, true)),
+    loadPublishingSettings().catch((error) => notice(`Publishing accounts unavailable: ${error.message}`, true)),
+  ]);
+}
+$("#open-dashboard").addEventListener("click", safe(() => showDashboard()));
+$("#open-settings").addEventListener("click", safe(() => showSettings()));
+document.querySelector(".settings-nav").addEventListener("click", (event) => {
+  const jump = event.target.closest("[data-settings-jump]");
+  if (!jump) return;
+  settingsSection(jump.dataset.settingsJump);
+  jump.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const top = document.querySelector(".settings-sections").getBoundingClientRect().top;
+  if (top < 0) window.scrollTo({ top: window.scrollY + top - 80 });
+});
 $("#dash-refresh").addEventListener("click", safe(loadOverview));
 $("#dash-pause-processing").addEventListener(
   "click",
@@ -2162,9 +2489,13 @@ $("#dash-pause-uploads").addEventListener(
     await loadOverview();
   }),
 );
-$("#dashboard-view").addEventListener(
+// Delegated for every view: project links, retries and channels appear on
+// Projects, Home and Settings.
+document.querySelector("main").addEventListener(
   "click",
   safe(async (event) => {
+    const go = event.target.closest("[data-goto]");
+    if (go) return go.dataset.gotoArg ? goto(go.dataset.goto, go.dataset.gotoArg) : goto(go.dataset.goto);
     const open = event.target.closest("[data-dash-open]");
     if (open) return selectProject(open.dataset.dashOpen);
     const retry = event.target.closest("[data-dash-retry]");
@@ -2237,7 +2568,7 @@ setInterval(async () => {
   if (dashPolling) return;
   dashPolling = true;
   try {
-    if (state.view === "dashboard") await loadOverview();
+    if (state.view === "dashboard" || state.view === "new") await loadOverview();
     else if (!state.overview || Date.now() - (state.overviewAt || 0) > 15000) {
       state.overviewAt = Date.now();
       updateDashBadge(await api("/api/overview"));
@@ -2757,8 +3088,7 @@ async function afterDelete(id, message) {
   state.projectMarkup = "";
   if (state.id === id) {
     state.id = null;
-    $("#project-view").hidden = true;
-    $("#new-project").click();
+    await showHome(true);
   }
   await refreshProjects();
 }
@@ -2924,7 +3254,7 @@ $("#consent-form").addEventListener(
 // ------------------------------------------------------ discovery (Phase 8)
 function discoverCard(item, inList) {
   return `<article class="discover-item" data-video="${escapeHTML(item.id)}">
-    <a href="${escapeHTML(item.url)}" target="_blank" rel="noopener">${item.thumbnail ? `<img src="${escapeHTML(item.thumbnail)}" alt="" loading="lazy">` : ""}</a>
+    <a href="${escapeHTML(item.url)}" target="_blank" rel="noopener">${item.thumbnail ? `<img src="${escapeHTML(item.thumbnail)}" alt="" loading="lazy" width="120" height="68">` : ""}</a>
     <div><a href="${escapeHTML(item.url)}" target="_blank" rel="noopener"><strong>${escapeHTML(item.title)}</strong></a>
     <small><a href="https://www.youtube.com/channel/${escapeHTML(item.channel_id)}" target="_blank" rel="noopener">${escapeHTML(item.channel_title)}</a>${item.live === "live" ? " · LIVE" : ""} · on YouTube${item.has_project ? " · already a project" : ""}</small>
     ${inList ? `<button type="button" data-discover-remove="${escapeHTML(item.id)}">Remove</button>` : `<button type="button" data-discover-add="${escapeHTML(item.id)}">Add to list</button>`}</div>
@@ -2993,12 +3323,8 @@ const campaignState = { list: [], current: null, dirty: false, types: [] };
 
 async function showCampaigns(id = null) {
   if (!location.hash.startsWith("#campaigns")) history.replaceState(null, "", "#campaigns");
-  state.view = "campaigns";
   state.id = null;
-  $("#new-view").hidden = true;
-  $("#project-view").hidden = true;
-  $("#dashboard-view").hidden = true;
-  $("#campaigns-view").hidden = false;
+  showView("campaigns");
   await loadCampaignList();
   const wanted = id || location.hash.split("/")[1] || campaignState.current?.id;
   if (wanted && campaignState.list.some((c) => c.id === wanted)) await openCampaign(wanted);
@@ -3024,7 +3350,7 @@ function renderCampaignList() {
       if (c.error)
         return `<p class="error">A campaign folder could not be read (${escapeHTML(c.id)}): ${escapeHTML(c.error)}</p>`;
       const icon = c.logo
-        ? `<img src="/campaign-asset/${c.id}/${c.logo}" alt="" />`
+        ? `<img src="/campaign-asset/${c.id}/${c.logo}" alt="" width="32" height="32" />`
         : '<span class="campaign-dot"></span>';
       const current = campaignState.current?.id === c.id;
       return `<button type="button" class="campaign-item" data-campaign="${c.id}" aria-current="${current}">
@@ -3115,7 +3441,7 @@ function renderCampaignAssets(data) {
     ? refs
         .map((a) => {
           const url = `/campaign-asset/${data.id}/${a.id}`;
-          const thumb = a.kind === "image" ? `<img src="${url}" alt="" />` : `<span class="file-kind">${escapeHTML(a.kind.toUpperCase())}</span>`;
+          const thumb = a.kind === "image" ? `<img src="${url}" alt="" width="48" height="36" />` : `<span class="file-kind">${escapeHTML(a.kind.toUpperCase())}</span>`;
           return `<li>${thumb}<span class="file-name"><a href="${url}" target="_blank" rel="noopener">${escapeHTML(a.name)}</a><br /><span class="hint">${formatSize(a.size)} · ${escapeHTML(a.kind)}</span></span>
             <button type="button" data-asset-remove="${a.id}" aria-label="Remove ${escapeHTML(a.name)}">Remove</button></li>`;
         })
@@ -3937,7 +4263,6 @@ $("#tab-production").addEventListener("click", safe(async () => {
   await loadProduction();
 }));
 async function openProjectById(id) {
-  $("#campaigns-view").hidden = true;
   await selectProject(id);
 }
 
@@ -4020,7 +4345,7 @@ function renderClipsPanel(data) {
       const c = clip.campaign || {};
       const url = `/media/${p.id}/clips/${encodeURIComponent(clip.name)}`;
       return `<div class="prod-clip" data-clip="${p.id}/${escapeHTML(clip.name)}">
-        <div class="prod-clip-head"><img src="${clipPoster(p, clip)}" alt="" loading="lazy" />
+        <div class="prod-clip-head"><img src="${clipPoster(p, clip)}" alt="" loading="lazy" width="90" height="160" />
           <div class="prod-clip-body"><strong>${escapeHTML(c.candidate?.title || clip.title || clip.name)}</strong>
             <p class="hint">${escapeHTML(p.title || p.id)} · ${clip.duration != null ? `${Number(clip.duration).toFixed(1)} s` : ""} · ${formatSize(clip.size)} · rendered ${new Date((c.rendered_at || clip.modified) * 1000).toLocaleString()}
               · ${escapeHTML(c.settings?.aspect || "")}${c.settings?.logo?.enabled ? " · logo" : ""}</p>
@@ -4385,3 +4710,742 @@ $("#layout-preview").addEventListener(
     showFacecamResult(result);
   }),
 );
+
+/* ------------------------------------------------------- Share & Export
+   One place to send a rendered clip to YouTube, Instagram, TikTok and X.
+   Publish… goes through each platform's official API (YouTube through the
+   existing upload queue) after a review dialog and your confirmation; a
+   platform is shown as published only when it confirmed the post.
+   "Export packages" is the manual fallback: files to post yourself. */
+const shareState = { spec: null, pub: null, project: null, data: null, clip: null,
+  platforms: new Set(), textFor: null, busy: false, preparing: [], jobs: [],
+  custom: {}, creator: null, tiktokMode: "draft" };
+const SHARE_ICONS = {
+  youtube: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="4" fill="#ff3d3d"/><path d="M10 9l5 3-5 3z" fill="#fff"/></svg>',
+  instagram: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5.5" fill="none" stroke="#f77ab4" stroke-width="2"/><circle cx="12" cy="12" r="4.2" fill="none" stroke="#f77ab4" stroke-width="2"/><circle cx="17.3" cy="6.7" r="1.3" fill="#f77ab4"/></svg>',
+  tiktok: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3v11.2a3.3 3.3 0 1 1-3.3-3.3" fill="none" stroke="#5ee6e6" stroke-width="2.4" stroke-linecap="round"/><path d="M14 3c.4 2.6 2.3 4.4 5 4.6" fill="none" stroke="#ff5b7f" stroke-width="2.4" stroke-linecap="round"/></svg>',
+  x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 16M20 4L4 20" stroke="#eef0e9" stroke-width="2.4" stroke-linecap="round"/></svg>',
+};
+const SHARE_ORDER = ["youtube", "instagram", "tiktok", "x"];
+const ACTIVE_JOB = ["ready", "uploading", "processing", "rate_limited"];
+function shareIcon(platform) {
+  return `<span class="share-icon">${SHARE_ICONS[platform] || ""}</span>`;
+}
+function shareChip(status, label) {
+  return `<span class="share-chip share-${escapeHTML(status)}">${escapeHTML(label || status)}</span>`;
+}
+// Character counting, identical to share.py (tests compare the two).
+// X: NFC; code points in X_LIGHT weigh 1 (Latin, Indian scripts), others 2;
+// an emoji counts 2 however many code points it has; a link counts 23 (a
+// bare domain the larger of 23 and its own length).
+const X_LIGHT = [[0, 4351], [8192, 8205], [8208, 8223], [8242, 8247]];
+const X_SCHEME_URL = /\b(?:https?:\/\/|www\.)[^\s]+/gi;
+const X_BARE_URL = /(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|info|io|co|in|gg|tv|me|ly|be|us|uk|app|dev|xyz|ai|ca|de|fr|jp)(?![\w-])(?:\/[^\s]*)?/gi;
+const X_SEQUENCE = new Set([0xfe0e, 0xfe0f, 0x20e3]);
+const isPictographic = (cp) =>
+  (cp >= 0x1f000 && cp <= 0x1faff) || (cp >= 0x2600 && cp <= 0x27bf) ||
+  (cp >= 0x2300 && cp <= 0x23ff) || (cp >= 0x2b00 && cp <= 0x2bff);
+const isModifier = (cp) =>
+  X_SEQUENCE.has(cp) || (cp >= 0x1f3fb && cp <= 0x1f3ff) || (cp >= 0xe0020 && cp <= 0xe007f);
+function emojiAt(cps, i) {
+  const n = cps.length, cp = cps[i];
+  if (cp >= 0x1f1e6 && cp <= 0x1f1ff)
+    return i + 1 < n && cps[i + 1] >= 0x1f1e6 && cps[i + 1] <= 0x1f1ff ? 2 : 1;
+  if (!(isPictographic(cp) || (i + 1 < n && X_SEQUENCE.has(cps[i + 1])))) return 0;
+  let j = i + 1;
+  while (j < n && isModifier(cps[j])) j++;
+  while (j + 1 < n && cps[j] === 0x200d && isPictographic(cps[j + 1])) {
+    j += 2;
+    while (j < n && isModifier(cps[j])) j++;
+  }
+  return j - i;
+}
+function xWeighted(text) {
+  const cps = [...text].map((c) => c.codePointAt(0));
+  let total = 0;
+  for (let i = 0; i < cps.length; ) {
+    const size = emojiAt(cps, i);
+    if (size) {
+      total += 2;
+      i += size;
+      continue;
+    }
+    total += X_LIGHT.some(([a, b]) => cps[i] >= a && cps[i] <= b) ? 1 : 2;
+    i++;
+  }
+  return total;
+}
+function xLength(text) {
+  text = String(text || "").normalize("NFC");
+  const spans = [
+    ...[...text.matchAll(X_SCHEME_URL)].map((m) => [m.index, m.index + m[0].length, true]),
+    ...[...text.matchAll(X_BARE_URL)].map((m) => [m.index, m.index + m[0].length, false]),
+  ].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let total = 0, pos = 0;
+  for (const [start, end, scheme] of spans) {
+    if (start < pos) continue;
+    total += xWeighted(text.slice(pos, start));
+    total += scheme ? 23 : Math.max(23, xWeighted(text.slice(start, end)));
+    pos = end;
+  }
+  return total + xWeighted(text.slice(pos));
+}
+// UTF-16 code units (JavaScript's own string length): TikTok's unit, and a
+// conservative count for Instagram.
+const utf16Length = (text) => String(text || "").length;
+const hashtagsIn = (text) =>
+  String(text || "").match(/(?<![\p{L}\p{M}\p{N}_#&])#(?=[^\s#])[^\s#,.!?;:()[\]{}<>"']+/gu) || [];
+function shareText() {
+  const form = $("#share-text-form");
+  return {
+    title: form.elements.title.value.trim(),
+    caption: form.elements.caption.value.trim(),
+    hashtags: form.elements.hashtags.value.split(/\s+/).map((h) => h.replace(/^#/, "")).filter(Boolean),
+  };
+}
+function postText(platform, text) {
+  const tags = text.hashtags.map((h) => "#" + h).join(" ");
+  const body = platform === "x" ? text.title : [text.title, text.caption].filter(Boolean).join("\n\n");
+  return [body, tags].filter(Boolean).join("\n\n");
+}
+function connectionOf(platform) {
+  return shareState.pub?.connections?.[platform] || null;
+}
+function modeText(platform, conn) {
+  if (!conn) return "";
+  if (platform === "youtube") return "Direct upload · existing upload queue";
+  if (platform === "tiktok")
+    return conn.mode === "direct" ? "Direct Post (audited app)" : "Draft upload · you post it in TikTok";
+  if (platform === "x") return `Direct publish · about $${conn.cost?.post_usd ?? "0.015"} per post`;
+  return "Direct publish";
+}
+
+// ------------------------------------------------------------ loading
+async function showShare(projectId = null, clipName = null) {
+  state.id = null;
+  showView("share");
+  history.replaceState(null, "", projectId ? `#share/${projectId}` : "#share");
+  const [data, pub] = await Promise.all([api("/api/share"), api("/api/publishing")]);
+  shareState.spec = data;
+  shareState.pub = pub;
+  const select = $("#share-project");
+  const withClips = data.projects.filter((p) => p.clips > 0);
+  select.innerHTML =
+    `<option value="">${withClips.length ? "Choose a project" : "No project has rendered clips yet"}</option>` +
+    withClips
+      .map((p) => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.title)} · ${p.clips} clip${p.clips === 1 ? "" : "s"}</option>`)
+      .join("");
+  const wanted = projectId || shareState.project || (withClips.length === 1 ? withClips[0].id : "");
+  select.value = withClips.some((p) => p.id === wanted) ? wanted : "";
+  if (projectId && select.value !== projectId)
+    notice("That project has no rendered clips yet. Export clips first, then share them.", true);
+  if (shareState.project !== (select.value || null)) shareState.textFor = null;
+  shareState.project = select.value || null;
+  if (clipName) shareState.clip = clipName;
+  const yt = connectionOf("youtube");
+  $("#share-youtube-account").innerHTML = yt?.state === "connected"
+    ? `YouTube uploads go to <strong>${escapeHTML(yt.account?.name || "your channel")}</strong>. Accounts and developer apps for every platform: <button type="button" class="link" data-goto="settings" data-goto-arg="settings-publishing">Settings → Publishing accounts</button>.`
+    : `Connect accounts in <button type="button" class="link" data-goto="settings" data-goto-arg="settings-publishing">Settings → Publishing accounts</button>. A platform that is not connected can still get a manual export package.`;
+  renderShareDestinations();
+  renderShareHistory(data.history, pub.jobs);
+  await loadShareProject();
+}
+async function loadShareProject() {
+  const id = shareState.project;
+  if (!id) {
+    shareState.data = null;
+    shareState.clip = null;
+    shareState.jobs = [];
+    renderShareClips();
+    await loadShareText();
+    renderShareDestinations();
+    renderShareResults();
+    return;
+  }
+  const data = await api(`/api/projects/${id}/share`);
+  if (shareState.project !== id) return;
+  shareState.data = data;
+  if (!data.clips.some((c) => c.name === shareState.clip))
+    shareState.clip = data.clips.length === 1 ? data.clips[0].name : null;
+  renderShareClips();
+  await loadShareText();
+  await loadShareJobs();
+  renderShareDestinations();
+  renderShareResults();
+}
+async function loadShareJobs() {
+  if (!shareState.project || !shareState.clip) {
+    shareState.jobs = [];
+    return;
+  }
+  const result = await api(`/api/projects/${shareState.project}/publish-jobs?clip=${encodeURIComponent(shareState.clip)}`);
+  shareState.jobs = result.jobs;
+}
+async function refreshShare() {
+  if (state.view !== "share") return;
+  const [overview, pub] = await Promise.all([api("/api/share"), api("/api/publishing")]);
+  shareState.pub = pub;
+  renderShareHistory(overview.history, pub.jobs);
+  if (!shareState.project) {
+    renderShareDestinations();
+    return;
+  }
+  const data = await api(`/api/projects/${shareState.project}/share`);
+  shareState.data = data;
+  await loadShareJobs();
+  renderShareClips();
+  renderShareDestinations();
+  renderShareResults();
+}
+function currentShareClip() {
+  return shareState.data?.clips.find((c) => c.name === shareState.clip) || null;
+}
+function latestJob(platform) {
+  return [...shareState.jobs].filter((j) => j.platform === platform)
+    .sort((a, b) => (b.updated || 0) - (a.updated || 0))[0] || null;
+}
+
+// ------------------------------------------------------------ rendering
+function renderShareClips() {
+  const clips = shareState.data?.clips || [];
+  $("#share-clip-count").textContent = shareState.data ? `${clips.length} CLIP${clips.length === 1 ? "" : "S"}` : "";
+  const markup = clips.length
+    ? clips
+        .map((c) => {
+          const on = c.name === shareState.clip;
+          const chips = SHARE_ORDER.map((p) => {
+            const d = c.destinations[p];
+            return d && d.status !== "not_prepared"
+              ? `<span class="mini-dest share-${escapeHTML(d.status)}" title="${escapeHTML(`${shareState.spec.platforms[p].name}: ${d.label}`)}">${shareIcon(p)}<span class="sr-only">${escapeHTML(`${shareState.spec.platforms[p].name}: ${d.label}`)}</span></span>`
+              : "";
+          }).join("");
+          return `<button type="button" role="radio" aria-checked="${on}" class="share-clip${on ? " selected" : ""}" data-share-pick="${escapeHTML(c.name)}">${c.poster ? `<img src="${encodeURI(c.poster)}" alt="" loading="lazy" width="54" height="72">` : '<span class="share-noposter" aria-hidden="true">▶</span>'}<span class="share-clip-text"><strong>${escapeHTML(c.title)}</strong><small>${c.duration ? formatDuration(c.duration) : ""}${c.bytes ? ` · ${formatSize(c.bytes)}` : ""}</small><span class="mini-dests">${chips}</span></span></button>`;
+        })
+        .join("")
+    : `<p class="muted">${shareState.project ? "This project has no rendered clips." : "Choose a project with rendered clips."}</p>`;
+  if (shareState.clipsMarkup !== markup) {
+    $("#share-clips").innerHTML = markup;
+    shareState.clipsMarkup = markup;
+  }
+}
+function renderShareDestinations() {
+  if (!shareState.spec) return;
+  const markup = SHARE_ORDER.map((p) => {
+    const info = shareState.spec.platforms[p];
+    const conn = connectionOf(p);
+    const on = shareState.platforms.has(p);
+    const account = conn?.account?.name ? `<span class="share-account">@${escapeHTML(String(conn.account.name).replace(/^@/, ""))}</span>` : "";
+    const why = conn && conn.state !== "connected" ? `<small class="share-why">${escapeHTML(conn.reason || "")}</small>` : `<small>${escapeHTML(modeText(p, conn))}</small>`;
+    return `<button type="button" class="share-dest${on ? " selected" : ""}" aria-pressed="${on}" data-share-dest="${p}">${shareIcon(p)}<span class="share-dest-text"><strong>${escapeHTML(info.name)} ${account}</strong>${conn ? shareChip(`conn-${conn.state}`, conn.label) : ""}${why}</span><span class="share-check" aria-hidden="true">${on ? "✓" : ""}</span></button>`;
+  }).join("");
+  if (shareState.destMarkup !== markup) {
+    $("#share-destinations").innerHTML = markup;
+    shareState.destMarkup = markup;
+  }
+  const count = shareState.platforms.size;
+  $("#share-dest-count").textContent = count ? `${count} SELECTED` : "NONE SELECTED";
+  renderPlatformSettings();
+  updateShareSummary();
+}
+async function loadShareText() {
+  const clip = shareState.clip;
+  const form = $("#share-text-form");
+  if (!clip || !shareState.project) {
+    form.reset();
+    shareState.textFor = null;
+    shareState.custom = {};
+    $("#share-text-source").textContent = "";
+    renderPlatformSettings();
+    updateShareSummary();
+    return;
+  }
+  const key = `${shareState.project}/${clip}`;
+  if (shareState.textFor === key) return;
+  const text = await api(`/api/projects/${shareState.project}/share-text?clip=${encodeURIComponent(clip)}`);
+  if (`${shareState.project}/${shareState.clip}` !== key) return;
+  shareState.textFor = key;
+  shareState.custom = {};
+  form.elements.title.value = text.title || "";
+  form.elements.caption.value = text.caption || "";
+  form.elements.hashtags.value = (text.hashtags || []).join(" ");
+  $("#share-text-source").textContent = text.source === "youtube_draft" ? "FROM YOUR YOUTUBE DRAFT" : "SUGGESTED · EDIT FREELY";
+  renderPlatformSettings(true);
+  updateShareSummary();
+}
+// Per-platform text starts as the common text; once you edit it, it is yours.
+function platformText(p) {
+  const field = document.querySelector(`[data-ptext="${p}"]`);
+  return field ? field.value : postText(p, shareText());
+}
+function renderPlatformSettings(reset = false) {
+  const box = $("#share-platform-settings");
+  const chosen = SHARE_ORDER.filter((p) => shareState.platforms.has(p));
+  const keep = {};
+  for (const el of box.querySelectorAll("[data-popt]")) keep[el.dataset.popt] = el.type === "checkbox" ? el.checked : el.value;
+  const ytConn = connectionOf("youtube");
+  const tk = connectionOf("tiktok");
+  const parts = chosen.map((p) => {
+    const name = shareState.spec.platforms[p].name;
+    const text = shareState.custom[p] && !reset ? shareState.custom[p] : postText(p, shareText());
+    const label = p === "x" ? "Post text" : p === "youtube" ? "Description (with hashtags)" : "Caption";
+    let extra = "";
+    if (p === "youtube")
+      extra = `<div class="pair"><label>Privacy<select data-popt="youtube.privacy"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label><label class="check"><input type="checkbox" data-popt="youtube.made_for_kids"> Made for kids</label></div>`;
+    if (p === "instagram")
+      extra = `<label class="check"><input type="checkbox" data-popt="instagram.share_to_feed" checked> Also show the Reel in the feed</label>`;
+    if (p === "tiktok") {
+      const direct = tk?.direct_post?.enabled;
+      extra = `<fieldset class="tiktok-mode"><legend>How to send it</legend><label class="check"><input type="radio" name="tiktok-mode" value="draft" data-popt="tiktok.mode.draft" ${shareState.tiktokMode !== "direct" ? "checked" : ""}> Upload a draft to my TikTok inbox (I finish and post it in TikTok)</label><label class="check"><input type="radio" name="tiktok-mode" value="direct" data-popt="tiktok.mode.direct" ${shareState.tiktokMode === "direct" ? "checked" : ""} ${direct ? "" : "disabled"}> Post directly${direct ? "" : " (not available: " + escapeHTML(tk?.direct_post?.reason || "") + ")"}</label></fieldset>`;
+      if (direct && shareState.tiktokMode === "direct") {
+        const c = shareState.creator;
+        extra += c
+          ? `<p class="hint">Posting as <strong>${escapeHTML(c.creator_nickname || c.creator_username || "")}</strong></p><label>Who can see this post<select data-popt="tiktok.privacy_level" required><option value="">Choose…</option>${(c.privacy_level_options || []).map((o) => `<option value="${escapeHTML(o)}">${escapeHTML(o.replaceAll("_", " ").toLowerCase())}</option>`).join("")}</select></label><label class="check"><input type="checkbox" data-popt="tiktok.allow_comment" ${c.comment_disabled ? "disabled" : "checked"}> Allow comments</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_duet" ${c.duet_disabled ? "disabled" : ""}> Allow Duet</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_stitch" ${c.stitch_disabled ? "disabled" : ""}> Allow Stitch</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_organic"> Promotes my own brand or business</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_content"> Paid partnership (branded content)</label><label class="check"><input type="checkbox" data-popt="tiktok.consent"> ${escapeHTML(tk.consent || "")}</label>`
+          : '<p class="hint">Loading your TikTok creator settings…</p>';
+      }
+    }
+    if (p === "x") extra = `<p class="hint">${escapeHTML(connectionOf("x")?.cost?.note || "")}</p>`;
+    return `<fieldset class="platform-settings" data-platform-settings="${p}"><legend>${shareIcon(p)} ${escapeHTML(name)}</legend><label>${label}<textarea rows="${p === "x" ? 3 : 4}" data-ptext="${p}">${escapeHTML(text)}</textarea></label><p class="hint" data-pcount="${p}"></p>${extra}</fieldset>`;
+  }).join("");
+  box.innerHTML = parts;
+  for (const [key, value] of Object.entries(keep)) {
+    const el = box.querySelector(`[data-popt="${CSS.escape(key)}"]`);
+    if (el && !el.disabled) {
+      if (el.type === "checkbox" || el.type === "radio") el.checked = value;
+      else el.value = value;
+    }
+  }
+  if (!("youtube.privacy" in keep) && box.querySelector('[data-popt="youtube.privacy"]'))
+    box.querySelector('[data-popt="youtube.privacy"]').value = ytConn?.default_privacy || "private";
+  updatePlatformCounters();
+}
+function updatePlatformCounters() {
+  for (const p of SHARE_ORDER) {
+    const out = document.querySelector(`[data-pcount="${p}"]`);
+    if (!out) continue;
+    const text = platformText(p);
+    let msg = "";
+    let ok = true;
+    if (p === "x") {
+      const n = xLength(text);
+      ok = n <= 280;
+      msg = `${n}/280 (X counting; standard accounts)`;
+    } else if (p === "youtube") {
+      const title = shareText().title;
+      ok = title.length <= 100;
+      msg = `Title ${title.length}/100 · description sent with #Shorts`;
+    } else {
+      const n = utf16Length(text);
+      const tags = hashtagsIn(text).length;
+      ok = n <= 2200 && (p !== "instagram" || tags <= 30);
+      msg = `${n}/2200${p === "instagram" ? ` · ${tags}/30 hashtags` : ""}`;
+    }
+    out.textContent = msg + (ok ? "" : " · over the limit");
+    out.classList.toggle("over", !ok);
+  }
+}
+function updateShareSummary() {
+  if (!shareState.spec) return;
+  const clip = currentShareClip();
+  const chosen = SHARE_ORDER.filter((p) => shareState.platforms.has(p));
+  const text = shareText();
+  const counters = [];
+  for (const p of chosen) {
+    if (p === "youtube") counters.push({ ok: text.title.length <= 100, text: `YouTube title ${text.title.length}/100` });
+    else if (p === "x") {
+      const n = xLength(postText("x", text));
+      counters.push({ ok: n <= 280, text: `X post ${n}/280` });
+    } else {
+      const body = postText(p, text);
+      const n = utf16Length(body);
+      const tags = hashtagsIn(body).length;
+      counters.push({ ok: n <= 2200, text: `${shareState.spec.platforms[p].name} caption ${n}/2200` });
+      if (p === "instagram") counters.push({ ok: tags <= 30, text: `Instagram hashtags ${tags}/30` });
+    }
+  }
+  $("#share-counters").innerHTML = counters
+    .map((c) => `<li class="${c.ok ? "" : "over"}">${escapeHTML(c.text)}${c.ok ? "" : " · over the limit"}</li>`)
+    .join("");
+  const publishable = chosen.filter((p) => connectionOf(p)?.can_publish);
+  const base = !!clip && chosen.length > 0 && !!text.title && !shareState.busy;
+  const exportable = chosen.filter((p) => p !== "youtube");
+  const prep = $("#share-prepare");
+  prep.disabled = !(base && exportable.length);
+  prep.textContent = shareState.busy && shareState.preparing.length
+    ? "Preparing…"
+    : `Export package${exportable.length === 1 ? "" : "s"}${exportable.length ? ` (${exportable.length})` : ""}`;
+  const pub = $("#share-publish");
+  pub.disabled = !(base && publishable.length);
+  pub.textContent = publishable.length > 1 ? `Publish to ${publishable.length}…` : publishable.length === 1
+    ? `Publish to ${shareState.spec.platforms[publishable[0]].name}…` : "Publish…";
+  const blocked = chosen.filter((p) => !connectionOf(p)?.can_publish).map((p) => shareState.spec.platforms[p].name);
+  $("#share-summary").textContent = !clip
+    ? "Choose a clip first."
+    : !chosen.length
+      ? "Choose one or more destinations."
+      : !text.title
+        ? "Add a title."
+        : blocked.length
+          ? `${blocked.join(", ")}: not ready to publish (see the card). You can still export a manual package.`
+          : "Publish… shows every post for review before anything is sent.";
+}
+function jobBlock(job) {
+  if (!job) return "";
+  const progress = typeof job.progress === "number" && job.state === "uploading"
+    ? `<progress max="1" value="${job.progress}"></progress>` : "";
+  const link = job.result?.url
+    ? `<a href="${encodeURI(job.result.url)}" target="_blank" rel="noopener">Open post ↗</a>` : "";
+  const id = job.result?.post_id ? `<span class="hint">ID ${escapeHTML(job.result.post_id)}</span>` : "";
+  const actions = [];
+  if (["failed", "rate_limited", "needs_attention"].includes(job.state))
+    actions.push(`<button type="button" data-job-retry="${escapeHTML(job.id)}" data-job-state="${escapeHTML(job.state)}">Retry</button>`);
+  if (["ready", "rate_limited", "failed", "needs_attention"].includes(job.state))
+    actions.push(`<button type="button" data-job-cancel="${escapeHTML(job.id)}">Cancel</button>`);
+  return `<div class="job-block"><div class="share-result-head"><span class="share-mode api">Publishing</span>${shareChip(job.state, job.label)}${link}${id}</div><p class="hint">${escapeHTML(job.detail || "")}</p>${progress}${job.error && job.state !== "published" ? `<p class="error">${escapeHTML(job.error)}</p>` : ""}${actions.length ? `<div class="share-actions">${actions.join("")}</div>` : ""}</div>`;
+}
+function renderShareResults() {
+  const clip = currentShareClip();
+  const box = $("#share-results");
+  if (!clip) {
+    box.innerHTML = '<p class="muted">Choose a clip to see where it is published or prepared.</p>';
+    return;
+  }
+  const pid = shareState.project;
+  box.innerHTML = SHARE_ORDER.map((p) => {
+    const info = shareState.spec.platforms[p];
+    const job = latestJob(p);
+    const preparing = shareState.preparing.includes(p);
+    const d = preparing ? { status: "preparing", label: "Preparing" } : clip.destinations[p];
+    let pkg = "";
+    if (p === "youtube") {
+      if (!job && d.status !== "not_prepared")
+        pkg = `<div class="pkg-block"><div class="share-result-head"><span class="share-mode">Upload queue</span>${shareChip(d.status, d.label)}${d.url ? `<a href="${encodeURI(d.url)}" target="_blank" rel="noopener">Open on YouTube ↗</a>` : ""}</div><div class="share-actions"><button type="button" data-share-youtube="${escapeHTML(clip.name)}">Upload details…</button></div></div>`;
+    } else if (d.status !== "not_prepared" || preparing) {
+      const base = `/media/${encodeURIComponent(pid)}/share/${encodeURIComponent(clip.name.slice(0, -4))}/${p}/`;
+      const caption = d.files?.caption || "caption.txt";
+      const files = ["ready", "needs_attention"].includes(d.status)
+        ? `<div class="share-actions"><button type="button" data-share-copy="${p}" data-file="${escapeHTML(base + caption)}">Copy ${p === "x" ? "post text" : "caption"}</button><button type="button" data-share-folder="${p}">Open folder</button><a href="${encodeURI(clip.url)}" download>Video ↓</a><a href="${base + caption}" download>${p === "x" ? "Post text" : "Caption"} ↓</a>${d.files?.cover ? `<a href="${base}cover.png" download>Cover ↓</a>` : ""}<a href="${base}post.json" download>Metadata ↓</a><a href="${base}README.txt" download>Instructions ↓</a><a href="${encodeURI(info.upload_url)}" target="_blank" rel="noopener">Open ${escapeHTML(info.name)} ↗</a></div>`
+        : "";
+      const warnings = (d.warnings || []).length ? `<ul class="share-warnings">${d.warnings.map((w) => `<li>${escapeHTML(w)}</li>`).join("")}</ul>` : "";
+      pkg = `<div class="pkg-block"><div class="share-result-head"><span class="share-mode">Manual export package</span>${shareChip(d.status, d.label)}</div><p class="hint">${["ready", "needs_attention"].includes(d.status) ? `Files to post yourself on ${escapeHTML(info.name)}; this is not a published post.` : escapeHTML(d.note || "")}</p>${warnings}${d.status === "failed" && d.error ? `<p class="error">${escapeHTML(d.error)}</p>` : ""}${files}</div>`;
+    }
+    const body = jobBlock(job) + pkg || `<p class="hint">Not published or prepared yet.</p>`;
+    return `<article class="share-result" data-result="${p}">${shareIcon(p)}<div class="share-result-body"><div class="share-result-head"><strong>${escapeHTML(info.name)}</strong></div>${body}</div></article>`;
+  }).join("");
+}
+function renderShareHistory(items, jobs = []) {
+  const spec = shareState.spec;
+  const rows = [
+    ...jobs.map((j) => ({ at: j.updated, platform: j.platform, title: j.options?.title || j.options?.metadata?.title || "", clip: j.clip, project_id: j.project_id, project_title: j.project_id, status: j.state, label: `${j.label} · published via API`, url: j.result?.url, error: j.state === "published" ? null : j.error })),
+    ...items.map((i) => ({ ...i, label: i.platform === "youtube" ? i.label : `${i.label} · export package` })),
+  ].sort((a, b) => (b.at || 0) - (a.at || 0));
+  $("#share-history-count").textContent = `${rows.length} ITEM${rows.length === 1 ? "" : "S"}`;
+  $("#share-history").innerHTML = rows.length
+    ? rows
+        .map((i) => `<tr><td>${escapeHTML(relTime(i.at))}</td><td class="share-history-dest">${shareIcon(i.platform)} ${escapeHTML(spec?.platforms[i.platform]?.name || i.platform)}</td><td>${escapeHTML(i.title || i.clip || "")}<small class="muted">${escapeHTML(i.clip || "")}</small></td><td><button type="button" class="link" data-dash-open="${escapeHTML(i.project_id || "")}">${escapeHTML(i.project_title || i.project_id || "")}</button></td><td>${shareChip(i.status, i.label)}${i.url ? ` <a href="${encodeURI(i.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${i.error ? `<small class="dash-error">${escapeHTML(i.error)}</small>` : ""}</td></tr>`)
+        .join("")
+    : '<tr><td colspan="5" class="muted">Nothing shared yet.</td></tr>';
+}
+
+// ------------------------------------------------------------ actions
+function readOption(key) {
+  const el = document.querySelector(`[data-popt="${CSS.escape(key)}"]`);
+  if (!el) return undefined;
+  return el.type === "checkbox" || el.type === "radio" ? el.checked : el.value;
+}
+function destinations() {
+  const text = shareText();
+  return SHARE_ORDER.filter((p) => shareState.platforms.has(p) && connectionOf(p)?.can_publish).map((p) => {
+    const body = platformText(p);
+    if (p === "youtube")
+      return { platform: p, options: { title: text.title, metadata: { title: text.title, description: body, hashtags: text.hashtags, tags: [], privacy: readOption("youtube.privacy") || "private", made_for_kids: !!readOption("youtube.made_for_kids") } } };
+    if (p === "instagram") return { platform: p, options: { title: text.title, caption: body, share_to_feed: readOption("instagram.share_to_feed") !== false } };
+    if (p === "x") return { platform: p, options: { title: text.title, text: body } };
+    const direct = shareState.tiktokMode === "direct";
+    return { platform: p, options: direct ? {
+      mode: "direct", title: body, privacy_level: readOption("tiktok.privacy_level") || "",
+      disable_comment: !readOption("tiktok.allow_comment"), disable_duet: !readOption("tiktok.allow_duet"),
+      disable_stitch: !readOption("tiktok.allow_stitch"), brand_organic: !!readOption("tiktok.brand_organic"),
+      brand_content: !!readOption("tiktok.brand_content"), consent: !!readOption("tiktok.consent") }
+      : { mode: "draft", title: text.title } };
+  });
+}
+async function publishFlow() {
+  const clip = currentShareClip();
+  const dests = destinations();
+  if (!clip || !dests.length) return;
+  $("#share-error").hidden = true;
+  const checks = await api("/api/publishing/preflight", { project_id: shareState.project, clip: clip.name, destinations: dests });
+  const rows = dests.map((d) => {
+    const conn = connectionOf(d.platform);
+    const problems = checks[d.platform] || [];
+    const name = shareState.spec.platforms[d.platform].name;
+    const preview = d.platform === "youtube" ? `${d.options.metadata.title}\n\n${d.options.metadata.description}` : d.options.caption ?? d.options.text ?? d.options.title ?? "";
+    const settings = d.platform === "youtube" ? `Privacy: ${d.options.metadata.privacy}${d.options.metadata.made_for_kids ? " · made for kids" : ""}`
+      : d.platform === "instagram" ? `Reel${d.options.share_to_feed ? " · also in the feed" : ""}`
+        : d.platform === "tiktok" ? (d.options.mode === "direct" ? `Direct Post · ${d.options.privacy_level || "privacy not chosen"}` : "Draft to your TikTok inbox: you finish and post it in TikTok")
+          : `Charged to your X developer account: about $${conn?.cost?.post_usd ?? "0.015"}`;
+    return `<section class="review-item${problems.length ? " blocked" : ""}">${shareIcon(d.platform)}<div><h3>${escapeHTML(name)} <span class="share-account">${escapeHTML(conn?.account?.name ? "@" + String(conn.account.name).replace(/^@/, "") : "")}</span></h3><p class="hint">${escapeHTML(modeText(d.platform, conn))} · ${escapeHTML(settings)}</p><pre class="review-text">${escapeHTML(preview)}</pre>${problems.length ? `<ul class="share-warnings">${problems.map((x) => `<li>${escapeHTML(x)}</li>`).join("")}</ul><p class="hint">Skipped: fix this first.</p>` : ""}</div></section>`;
+  });
+  const ready = dests.filter((d) => !(checks[d.platform] || []).length);
+  $("#publish-review-clip").textContent = `${clip.title} · ${clip.name}`;
+  $("#publish-review-body").innerHTML = rows.join("");
+  $("#publish-review-error").hidden = true;
+  const go = $("#publish-review-go");
+  go.disabled = !ready.length;
+  go.textContent = ready.length > 1 ? `Publish to ${ready.length}` : ready.length ? `Publish to ${shareState.spec.platforms[ready[0].platform].name}` : "Nothing to publish";
+  const dialog = $("#publish-review");
+  dialog.returnValue = "";
+  dialog.showModal();
+  const answer = await new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
+  if (answer !== "publish" || !ready.length) return;
+  shareState.busy = true;
+  updateShareSummary();
+  try {
+    const result = await api("/api/publishing/publish", { project_id: shareState.project, clip: clip.name, destinations: ready, confirm: true }, { timeout: 120000 });
+    const lines = Object.entries(result.results).map(([p, r]) => `${shareState.spec.platforms[p].name}: ${r.queued ? "started" : r.duplicate ? "already published or in progress (not sent again)" : (r.problems || []).join(" ")}`);
+    notice(lines.join(" · "));
+  } catch (error) {
+    $("#share-error").textContent = error.message;
+    $("#share-error").hidden = false;
+  } finally {
+    shareState.busy = false;
+  }
+  await refreshShare();
+  updateShareSummary();
+}
+async function prepareShare() {
+  const clip = currentShareClip();
+  const platforms = SHARE_ORDER.filter((p) => shareState.platforms.has(p) && p !== "youtube");
+  if (!clip || !platforms.length) return;
+  $("#share-error").hidden = true;
+  shareState.busy = true;
+  shareState.preparing = platforms;
+  updateShareSummary();
+  renderShareResults();
+  try {
+    const result = await api(`/api/projects/${shareState.project}/share`, {
+      clip: clip.name, platforms, text: shareText(),
+    }, { timeout: 120000 });
+    const failed = Object.entries(result.results).filter(([, r]) => r.status === "failed");
+    const ok = platforms.length - failed.length;
+    notice(
+      failed.length
+        ? `${ok} of ${platforms.length} packages prepared. ${failed.map(([p, r]) => `${shareState.spec.platforms[p].name}: ${r.error}`).join(" · ")}`
+        : `Export packages prepared for ${platforms.map((p) => shareState.spec.platforms[p].name).join(", ")}. Nothing was posted.`,
+      failed.length > 0,
+    );
+  } catch (error) {
+    $("#share-error").textContent = error.message;
+    $("#share-error").hidden = false;
+  } finally {
+    shareState.busy = false;
+    shareState.preparing = [];
+  }
+  await refreshShare();
+  updateShareSummary();
+}
+async function loadCreatorInfo() {
+  shareState.creator = null;
+  renderPlatformSettings();
+  try {
+    shareState.creator = await api("/api/publishing/tiktok/creator-info", {});
+  } catch (error) {
+    notice(`TikTok creator settings: ${error.message}`, true);
+    shareState.tiktokMode = "draft";
+  }
+  renderPlatformSettings();
+}
+$("#open-share").addEventListener("click", safe(() => showShare()));
+$("#share-project").addEventListener(
+  "change",
+  safe(async (event) => {
+    shareState.project = event.target.value || null;
+    shareState.clip = null;
+    shareState.textFor = null;
+    history.replaceState(null, "", shareState.project ? `#share/${shareState.project}` : "#share");
+    await loadShareProject();
+  }),
+);
+$("#share-clips").addEventListener(
+  "click",
+  safe(async (event) => {
+    const pick = event.target.closest("[data-share-pick]");
+    if (!pick) return;
+    shareState.clip = pick.dataset.sharePick;
+    renderShareClips();
+    await loadShareText();
+    await loadShareJobs();
+    renderShareDestinations();
+    renderShareResults();
+    document.querySelector(`[data-share-pick="${CSS.escape(shareState.clip)}"]`)?.focus();
+  }),
+);
+$("#share-destinations").addEventListener("click", (event) => {
+  const dest = event.target.closest("[data-share-dest]");
+  if (!dest) return;
+  const p = dest.dataset.shareDest;
+  if (shareState.platforms.has(p)) shareState.platforms.delete(p);
+  else shareState.platforms.add(p);
+  renderShareDestinations();
+  document.querySelector(`[data-share-dest="${p}"]`)?.focus();
+});
+$("#share-text-form").addEventListener("input", () => {
+  renderPlatformSettings();
+  updateShareSummary();
+});
+$("#share-text-form").addEventListener("submit", (event) => event.preventDefault());
+$("#share-platform-settings").addEventListener("input", (event) => {
+  const p = event.target.dataset.ptext;
+  if (p) shareState.custom[p] = event.target.value;
+  updatePlatformCounters();
+});
+$("#share-platform-settings").addEventListener("change", safe(async (event) => {
+  if (event.target.name === "tiktok-mode") {
+    shareState.tiktokMode = event.target.value;
+    if (shareState.tiktokMode === "direct") await loadCreatorInfo();
+    else renderPlatformSettings();
+  }
+}));
+$("#share-prepare").addEventListener("click", safe(prepareShare));
+$("#share-publish").addEventListener("click", safe(publishFlow));
+$("#share-results").addEventListener(
+  "click",
+  safe(async (event) => {
+    const yt = event.target.closest("[data-share-youtube]");
+    if (yt) return openPublish(yt.dataset.shareYoutube, false, shareState.project);
+    const copy = event.target.closest("[data-share-copy]");
+    if (copy) {
+      const response = await fetch(copy.dataset.file);
+      if (!response.ok) throw new Error("The package file is missing; prepare it again.");
+      return copyText((await response.text()).trim());
+    }
+    const folder = event.target.closest("[data-share-folder]");
+    if (folder) {
+      await api(`/api/projects/${shareState.project}/share-folder`, {
+        clip: shareState.clip, platform: folder.dataset.shareFolder,
+      });
+      return notice("Package folder opened.");
+    }
+    const retry = event.target.closest("[data-job-retry]");
+    if (retry) {
+      let checked = false;
+      if (retry.dataset.jobState === "needs_attention") {
+        checked = await askDialog({ title: "Did you check the platform?",
+          body: "Chopify lost the platform's answer to this post. Retry only if the post is NOT on your account, or it will be posted twice.",
+          confirmText: "I checked: retry", danger: true });
+        if (!checked) return;
+      }
+      await api(`/api/publishing/jobs/${retry.dataset.jobRetry}/retry`, { confirm_checked: checked === true });
+      notice("Queued again.");
+      return refreshShare();
+    }
+    const cancel = event.target.closest("[data-job-cancel]");
+    if (cancel) {
+      await api(`/api/publishing/jobs/${cancel.dataset.jobCancel}/cancel`, {});
+      notice("Publishing cancelled.");
+      return refreshShare();
+    }
+  }),
+);
+setInterval(() => {
+  if (state.view !== "share") return;
+  if (shareState.jobs.some((j) => ACTIVE_JOB.includes(j.state)) || youtubeActive())
+    refreshShare().catch(() => {});
+}, 3000);
+
+// ---------------------------------------------- Settings: publishing accounts
+const PUB_FIELDS = {
+  instagram: [["app_id", "Instagram App ID", false], ["app_secret", "Instagram App secret", true]],
+  tiktok: [["client_key", "Client key", false], ["client_secret", "Client secret", true]],
+  x: [["client_id", "OAuth 2.0 Client ID", false], ["client_secret", "Client secret (confidential clients only)", true]],
+};
+function renderPublishingSettings(pub) {
+  const box = $("#publishing-accounts");
+  if (!pub || box.contains(document.activeElement)) return;
+  box.innerHTML = ["instagram", "tiktok", "x"].map((p) => {
+    const c = pub.connections[p];
+    const app = c.app || {};
+    const fields = PUB_FIELDS[p].map(([key, label, secret]) => `<label>${escapeHTML(label)}<input name="${key}" ${secret ? 'type="password" autocomplete="new-password"' : 'autocomplete="off"'} placeholder="${escapeHTML(secret ? (app[key] ? `saved ${app[key]} · leave empty to keep` : "") : "")}" value="${secret ? "" : escapeHTML(app[key] || "")}"></label>`).join("");
+    let extra = "";
+    if (p === "tiktok")
+      extra = `<label class="check"><input type="checkbox" name="direct_post_audited" ${app.direct_post_audited ? "checked" : ""}> My TikTok app passed TikTok's audit for Direct Post and serves a public audience</label><p class="hint">${escapeHTML(c.direct_post?.reason || "")}</p>`;
+    if (p === "x")
+      extra = `<p class="hint">${escapeHTML(c.cost?.note || "")}</p><label class="check"><input type="checkbox" name="costs_acknowledged" ${app.costs_acknowledged ? "checked" : ""}> I understand X charges my developer account for each post Chopify publishes</label>`;
+    const account = c.account?.name ? `<strong>@${escapeHTML(String(c.account.name).replace(/^@/, ""))}</strong>${c.account.type ? ` · ${escapeHTML(c.account.type)}` : ""}` : "No account connected";
+    const token = p === "instagram" ? `<details class="disclosure"><summary>Or paste a token from the Meta App Dashboard</summary><label>Access token<input name="ig_token" type="password" autocomplete="off"></label><button type="button" data-pub-token="instagram">Use this token</button></details>` : "";
+    return `<article class="pub-account" data-pub="${p}"><div class="share-result-head">${shareIcon(p)}<strong>${escapeHTML(c.name)}</strong>${shareChip(`conn-${c.state}`, c.label)}</div><p class="hint">${account}. ${escapeHTML(c.reason || "")}</p>${c.redirect_uri ? `<p class="hint">Redirect URI to register: <code>${escapeHTML(c.redirect_uri)}</code></p>` : ""}<form data-pub-form="${p}" autocomplete="off">${fields}${extra}<div class="share-actions"><button type="submit">Save</button><button type="button" class="primary" data-pub-connect="${p}">${c.account ? "Reconnect" : "Connect"}</button>${c.account ? `<button type="button" class="danger" data-pub-disconnect="${p}">Disconnect</button>` : ""}<button type="button" data-pub-remove="${p}">Remove app settings</button></div></form>${token}<p class="hint">Requires: ${escapeHTML((c.requires || []).join(" · "))}. Setup: ${escapeHTML(c.setup || "")}</p></article>`;
+  }).join("");
+  const host = pub.hosting || {};
+  const form = $("#hosting-form");
+  if (!form.contains(document.activeElement))
+    form.innerHTML = `<div class="pair"><label>Endpoint (https)<input name="endpoint" value="${escapeHTML(host.endpoint || "")}" placeholder="https://<account>.r2.cloudflarestorage.com"></label><label>Bucket<input name="bucket" value="${escapeHTML(host.bucket || "")}"></label></div><div class="pair"><label>Region<input name="region" value="${escapeHTML(host.region || "")}" placeholder="auto or us-east-1"></label><label>Folder prefix<input name="prefix" value="${escapeHTML(host.prefix || "chopify-temp/")}"></label></div><div class="pair"><label>Access key ID<input name="access_key_id" autocomplete="off" value="${escapeHTML(host.access_key_id || "")}"></label><label>Secret access key<input name="secret_access_key" type="password" autocomplete="new-password" placeholder="${escapeHTML(host.secret_access_key ? `saved ${host.secret_access_key} · leave empty to keep` : "")}"></label></div><div class="pair"><label>Link lifetime (hours)<input name="url_hours" type="number" min="1" max="168" value="${escapeHTML(host.url_hours || 6)}"></label><label class="check"><input type="checkbox" name="virtual_host" ${host.virtual_host ? "checked" : ""}> Virtual-hosted URLs (bucket.endpoint)</label></div><p class="hint">${host.configured ? `Configured. ${host.hosted_now || 0} clip(s) hosted right now.` : "Not configured: Instagram publishing stays off."}</p><div class="share-actions"><button type="submit">Save media hosting</button>${host.configured ? '<button type="button" data-pub-remove="media_host">Remove</button>' : ""}</div>`;
+}
+async function loadPublishingSettings() {
+  const pub = await api("/api/publishing");
+  shareState.pub = pub;
+  renderPublishingSettings(pub);
+}
+$("#publishing-accounts").addEventListener("submit", safe(async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const p = form.dataset.pubForm;
+  const values = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    values[el.name] = el.type === "checkbox" ? el.checked : el.value.trim();
+  }
+  await api(`/api/publishing/${p}/configure`, { values });
+  form.reset();
+  notice(`${p === "x" ? "X" : p[0].toUpperCase() + p.slice(1)} settings saved (secrets encrypted).`);
+  await loadPublishingSettings();
+}));
+$("#publishing-accounts").addEventListener("click", safe(async (event) => {
+  const connect = event.target.closest("[data-pub-connect]");
+  if (connect) {
+    const result = await api(`/api/publishing/${connect.dataset.pubConnect}/connect`, {});
+    window.open(result.url, "_blank", "noopener");
+    notice("Finish signing in in the tab that opened, then come back here.");
+    return;
+  }
+  const disconnect = event.target.closest("[data-pub-disconnect]");
+  if (disconnect) {
+    if (!(await askDialog({ title: "Disconnect this account?", body: "Chopify deletes its saved access (and revokes it where the platform allows). Published posts stay.", confirmText: "Disconnect", danger: true }))) return;
+    await api(`/api/publishing/${disconnect.dataset.pubDisconnect}/disconnect`, {});
+    notice("Disconnected.");
+    return loadPublishingSettings();
+  }
+  const remove = event.target.closest("[data-pub-remove]");
+  if (remove) {
+    if (!(await askDialog({ title: "Remove these app settings?", body: "The saved IDs and secrets for this app are deleted from this computer.", confirmText: "Remove", danger: true }))) return;
+    await api(`/api/publishing/${remove.dataset.pubRemove}/remove`, {});
+    notice("Removed.");
+    return loadPublishingSettings();
+  }
+  const token = event.target.closest("[data-pub-token]");
+  if (token) {
+    const input = token.closest("details").querySelector("[name=ig_token]");
+    await api("/api/publishing/instagram/token", { token: input.value.trim() });
+    input.value = "";
+    notice("Instagram account connected with your token.");
+    return loadPublishingSettings();
+  }
+}));
+$("#hosting-form").addEventListener("submit", safe(async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const values = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    values[el.name] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value.trim();
+  }
+  await api("/api/publishing/media_host/configure", { values });
+  notice("Media hosting saved (the secret key is encrypted).");
+  await loadPublishingSettings();
+}));
+$("#hosting-form").addEventListener("click", safe(async (event) => {
+  const remove = event.target.closest("[data-pub-remove]");
+  if (!remove) return;
+  if (!(await askDialog({ title: "Remove media hosting?", body: "Instagram publishing stops until hosting is configured again.", confirmText: "Remove", danger: true }))) return;
+  await api("/api/publishing/media_host/remove", {});
+  await loadPublishingSettings();
+}));

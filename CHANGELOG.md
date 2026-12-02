@@ -7,6 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Studio redesign (minimal dark design system)
+- One design system in `assets/studio/style.css`, after the reference designs
+  (Share Center, Clip Studio, Navigation, visual identity): navy-slate
+  surfaces, one violet accent, thin borders instead of shadows, small radii
+  (4-10 px), semantic status colours, platform colours only to identify
+  YouTube, Instagram, TikTok and X. No new dependencies; vanilla HTML, CSS and
+  JavaScript as before.
+- Shell: an icon rail with short labels, a breadcrumb top bar with New project,
+  a projects panel beside the rail in Clip Studio on wide screens, an icon-only
+  rail on tablets and a bottom tab bar on phones.
+- Home: a prompt-style import box (sources, format, Check source, Find clips)
+  and recent projects as thumbnail cards.
+- Projects: grid of thumbnail cards or the detailed table (Grid | List),
+  search, status filter and sort in the page. Thumbnails: YouTube projects
+  whose details Chopify already read show the video's thumbnail from YouTube's
+  image server (as Discover does); other projects show their initial.
+- Clip Studio: candidate cards with score pills, a sticky selection bar,
+  rendered clips with their poster and compact actions.
+- Share & Export: clip thumbnails, the four destinations side by side with a
+  platform line, post text beside the per-clip status; every publishing state
+  has its own look (a TikTok draft never looks published).
+- Settings: one section at a time with grouped side navigation and deep links
+  (`#settings/<section>`); Processing defaults save through the existing
+  automation settings. No setting was removed.
+- Browser tests: `tests/test_ui_redesign_browser.py`.
+
+### Publishing to Instagram, TikTok and X (official APIs)
+- `publishing/` package: one adapter per platform behind a common interface,
+  one persistent job queue and one encrypted credential vault (DPAPI, like the
+  YouTube sign-in). docs/PUBLISHING.md has the capability matrix and setup.
+- YouTube: publishing jobs go through the existing upload queue (approve with
+  the Publish confirmation; resumable upload, quota and daily limit as before).
+- Instagram (Instagram API with Instagram Login): OAuth or a dashboard token,
+  professional accounts only; the clip is hosted temporarily on your own
+  S3-compatible bucket (presigned AWS SigV4 link, deleted after processing),
+  then Reels container → status → media_publish → permalink. The 24-hour
+  publishing limit is checked first. A lost publish answer is resolved from
+  the container status, never by publishing again.
+- TikTok (Content Posting API): Login Kit with PKCE; draft upload to the
+  creator's inbox (`video.upload`), shown as "Draft uploaded to TikTok,
+  awaiting user completion" until TikTok reports the post. Direct Post is
+  implemented with TikTok's UX rules but disabled: TikTok's guidelines exclude
+  tools for posting to your own or your team's accounts; it can be enabled only
+  for an audited public app.
+- X (API v2): OAuth 2.0 with PKCE, chunked media upload (initialize / append /
+  finalize / status), `POST /2/tweets`; posting needs a cost acknowledgement
+  (pay-per-use, $0.015 per post) and is never repeated automatically when an
+  answer was lost.
+- Share & Export: per-platform text and settings, connected accounts, one
+  review dialog and confirmation before anything is sent, live per-platform
+  status with post IDs and links, safe retry and cancel. Settings →
+  Publishing accounts configures apps, media hosting and connections.
+- Correction: X's 2 min 20 s / 512 MB video limit applies to Direct Messages;
+  posts allow 20 min and 8 GB without Premium. The export package checks now
+  use the post limits.
+- Tests never reach the network: the publishing transport is blocked in
+  conftest and every platform is tested against a fake API.
+
+### Share & Export, and a simpler Studio
+- **Share & Export** (`share.py`, docs/SHARING.md): choose a rendered clip and
+  any of YouTube, Instagram, TikTok and X. YouTube reuses the existing upload
+  queue (preparing creates the draft; the upload still starts only from
+  "Upload to YouTube…" with confirmation). Instagram, TikTok and X get a
+  ready-to-upload package per platform in `<project>/share/<clip>/<platform>/`
+  (caption, hashtags, cover, metadata, instructions); the rendered MP4 is reused,
+  never re-rendered or copied. Destinations are prepared independently: one
+  failure keeps the others. Statuses: Not prepared, Preparing, Ready to upload,
+  Uploading, Published (only a YouTube upload with its URL), Failed, Needs
+  attention. Packages are never shown as published. Platform text rules come
+  from the platforms' documentation and are warnings; text is never shortened
+  for you. X is counted as X does (NFC, weighted ranges incl. Indian scripts,
+  one emoji = 2 however composed, links 23; standard-account limits, Premium
+  not assumed); TikTok in UTF-16 units; Instagram conservatively in UTF-16
+  units. The page and `share.py` use the same counting. Upload & export history lists queue uploads and packages; campaign
+  publishing is unchanged. The share record (`share/share.json`) is kept by
+  storage cleanup; packages are regenerable supporting files.
+- Navigation: Home, Projects, Campaigns, Share & Export and Settings in the
+  left rail (with the project list below). Home starts a project (format
+  first; speed, compute, model and caption style under Advanced options),
+  continues recent projects and keeps live recording, YouTube discovery and
+  channel monitoring under "More ways to start". Projects is the former
+  dashboard (pipeline, jobs, upload queue, activity). Settings gathers the
+  YouTube account and upload limits, AI, automation, brand presets and
+  storage. `#dashboard`, `#campaigns/<id>` and the other links still work.
+- Clip Studio: a "Next step" bar shows the project's progress (Import →
+  Share) and one recommended action; clip settings show the basics (how clips
+  are found, format, length, framing, caption style, brand) with everything
+  else under Advanced settings; Caption look starts collapsed. Each rendered
+  clip has Share & export…. Every setting and control is still there.
+- Fixes: on phones and tablets the page no longer scrolls sideways (screen
+  reader labels inside tables escaped their scroll box); background polling no
+  longer re-renders the rendered-clips list when nothing changed, so a click
+  on a clip's button is no longer lost and its checkbox stays ticked.
+
 ### Long-form gaming clips: 75-120 s stories, streamer on top, tracked gameplay
 - Story discovery (prompt v7): the judge follows whole situations (setup,
   event, reaction, payoff) and gives each story's natural range, the wider

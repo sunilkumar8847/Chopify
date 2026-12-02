@@ -101,9 +101,12 @@ day are available (YouTube's search quota).
 
 1. Run `python dashboard.py` and open the printed `127.0.0.1` address.
 2. Enter an absolute local video path or URL. Add one source per line for a batch.
-3. Choose aspect ratio, speech model, and starting caption style. In
-   **Transcription & scoring**, set the minimum score (default 8.0) and an
-   optional preferred length. Click **Find clips**.
+3. Choose the format. Speed profile, compute, speech model and starting
+   caption style are under **Advanced options**. After the project opens, its
+   **Clip settings** show the basics (how clips are found, format, length,
+   framing, caption style); the minimum score (default 8.0), preferred length,
+   search, transcription and audio options are under **Advanced settings**.
+   Click **Find clips**.
 4. Watch stage progress in the project list and open **Job log** for details.
 5. Read the selection summary above the candidates. Use **Previous** / **Next**
    to page through 25 cards at a time, and **Select all** / **Select none** to

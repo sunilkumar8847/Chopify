@@ -1,6 +1,7 @@
 """Chopify Studio: loopback browser UI with a serial, resumable project queue."""
 import argparse
 from concurrent.futures import Future
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -32,6 +33,8 @@ import live_ingest
 import project_admin
 import publish_consent
 import scheduler as scheduler_mod
+import share as share_mod
+from publishing import service as publishing_service
 import compliance
 import youtube_data
 import download_and_transcribe as dt
@@ -313,6 +316,9 @@ class Studio:
         # Phase 5: YouTube. Uploads run only for clips the user approved.
         self.youtube = youtube_auth.YouTubeAccount()
         self.uploads = youtube_upload.UploadQueue(self.youtube)
+        # Publishing to YouTube (through the queue above), Instagram, TikTok, X.
+        self.publisher = publishing_service.Publisher(
+            self.root, self.youtube, self.uploads, kick_uploads=lambda: self.kick_uploads())
         # Phase 7: consent-based automatic publishing.
         self.consents = publish_consent.ConsentStore()
         self.autopublish = publish_consent.AutoPublisher(
@@ -638,6 +644,8 @@ class Studio:
             rows.append({
                 "id": state["id"], "source": state.get("source"),
                 "title": meta.get("title") or Path(str(state.get("source") or "")).name,
+                # the name shown everywhere else (Home, sidebar): your own title if set
+                "display_title": project_admin.display_title(state),
                 "status": state.get("status"), "stage": state.get("stage"),
                 "error": state.get("error"), "created": state.get("created"),
                 "updated": state.get("updated"), "busy": self.busy(state["id"]),
@@ -993,6 +1001,52 @@ class Studio:
             self.kick_uploads()
         return entry, reason
 
+    # ------------------------------------------------ Share & Export
+    def share_overview(self):
+        """Platforms, projects with rendered clips, and the share history."""
+        rows = []
+        for state in self.list_projects():
+            clips = projects.project_path(self.root, state["id"]) / "clips"
+            count = sum(1 for c in clips.glob("*.mp4") if not c.name.startswith("_")) \
+                if clips.is_dir() else 0
+            rows.append({"id": state["id"], "title": project_admin.display_title(state),
+                         "clips": count, "campaign": (state.get("campaign") or {}).get("id")})
+        return {**share_mod.spec(), "projects": rows,
+                "history": share_mod.history(self.root, self.uploads),
+                "youtube": {"connected": bool(self.youtube.status().get("connected")),
+                            "channel": (self.youtube.status().get("channel") or {}).get("title")}}
+
+    def share_project(self, project_id):
+        state = projects.read_project(projects.project_path(self.root, project_id))
+        return {"id": project_id, "title": project_admin.display_title(state),
+                "campaign": (state.get("campaign") or {}).get("id"),
+                "clips": share_mod.project_overview(self.root, project_id, self.uploads)}
+
+    def share_text(self, project_id, clip_name):
+        path, clip = share_mod.clip_file(self.root, project_id, clip_name)
+        return share_mod.default_text(path, clip, self.uploads, clip_info(path, clip))
+
+    def share_prepare(self, project_id, clip_name, platforms, text=None):
+        path, clip = share_mod.clip_file(self.root, project_id, clip_name)
+        result = share_mod.prepare(self.root, project_id, clip_name, platforms, text,
+                                   uploads=self.uploads, publish_draft=self.publish_draft,
+                                   info=clip_info(path, clip))
+        done = [share_mod.PLATFORMS[p]["name"] for p, r in result["results"].items()
+                if r["status"] != "failed"]
+        if done:
+            self.events.add("share", f"Prepared {clip.name} for {', '.join(done)} "
+                            "(nothing was posted).", project_id)
+        return result
+
+    def open_path(self, folder):
+        """Open a folder Chopify made (validated by the caller) in Explorer."""
+        if sys.platform == "win32":
+            os.startfile(str(folder))        # noqa: S606 - local folder, validated
+        else:
+            subprocess.Popen(["xdg-open" if sys.platform != "darwin" else "open",
+                              str(folder)])
+        return {"opened": str(folder)}
+
     def consent_state(self, project_id):
         projects.project_path(self.root, project_id)
         account = self.youtube.status()
@@ -1323,6 +1377,7 @@ class Studio:
     def close(self):
         if self.scheduler is not None:
             self.scheduler.stopping.set()     # interrupted tasks resume after restart
+        self.publisher.stop()
         with self.lock:
             self.closing = True
             if self.upload_timer is not None:
@@ -1374,6 +1429,30 @@ class Handler(BaseHTTPRequestHandler):
 
     request_id = None
     status_sent = None
+
+    def oauth_callback(self, platform):
+        """The platform's sign-in redirect (state checked before anything else)."""
+        query = parse_qs(urlsplit(self.path).query)
+        value = lambda k: (query.get(k) or [None])[0]           # noqa: E731
+        try:
+            if platform not in publishing_service.APP_FIELDS:
+                raise ValueError("Unknown platform.")
+            self.app.publisher.finish(platform, value("state"), value("code"),
+                                      value("error") or value("error_code"))
+            ok, text = True, "Connected. You can close this tab and return to Chopify."
+        except (ValueError, KeyError, OSError, publishing_service.PublishError) as exc:
+            ok, text = False, f"Chopify could not connect: {exc}"
+        page = ("<!doctype html><meta charset=utf-8><title>Chopify</title>"
+                "<body style='font-family:sans-serif;background:#15191b;color:#eef0e9;"
+                f"padding:40px'><h2>{html_escape(text)}</h2></body>").encode()
+        self.status_sent = 200 if ok else 400
+        self.send_response(self.status_sent)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(page)
 
     def send_json(self, data, status=200):
         if self.client_gone:
@@ -1596,6 +1675,21 @@ class Handler(BaseHTTPRequestHandler):
                                        "files": len(found["files"])})
             if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "consent":
                 return self.send_json(self.app.consent_state(parts[2]))
+            if parts == ["api", "publishing"]:
+                return self.send_json(self.app.publisher.overview())
+            if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "publish-jobs":
+                clip = parse_qs(urlsplit(self.path).query).get("clip", [None])[0]
+                projects.project_path(self.app.root, parts[2])          # validates the id
+                return self.send_json({"jobs": self.app.publisher.jobs_for(parts[2], clip)})
+            if len(parts) == 3 and parts[0] == "oauth" and parts[2] == "callback":
+                return self.oauth_callback(parts[1])
+            if parts == ["api", "share"]:
+                return self.send_json(self.app.share_overview())
+            if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "share":
+                return self.send_json(self.app.share_project(parts[2]))
+            if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "share-text":
+                clip = parse_qs(urlsplit(self.path).query).get("clip", [None])[0]
+                return self.send_json(self.app.share_text(parts[2], clip))
             if len(parts) == 3 and parts[:2] == ["api", "projects"]:
                 data = project_detail(self.app.root, parts[2])
                 data["busy"] = self.app.busy(parts[2])
@@ -1612,6 +1706,9 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2:] == ["source"]:
                     source = projects.read_json(path / "transcript.json")["video"]
                     return self.send_file(Path(source))
+                if len(parts) == 6 and parts[2] == "share":
+                    return self.send_file(share_mod.package_file(
+                        self.app.root, parts[1], parts[3], parts[4], parts[5]))
                 if len(parts) != 4 or parts[2] not in {"clips", "previews"}:
                     raise ValueError("Unknown media path.")
                 file = (path / parts[2] / parts[3]).resolve()
@@ -1759,6 +1856,22 @@ class Handler(BaseHTTPRequestHandler):
                     confirm_clips=count))
             if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "retry":
                 return self.send_json(self.app.retry(parts[2]))
+            if parts[:2] == ["api", "publishing"]:
+                return self.publishing_post(parts, body)
+            if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] in {
+                    "share", "share-folder"}:
+                # Sharing uses finished clips only, so a running job does not block it.
+                clip = body.get("clip")
+                if not isinstance(clip, str):
+                    raise ValueError("Choose a rendered clip.")
+                if parts[3] == "share-folder":
+                    folder = share_mod.package_folder(self.app.root, parts[2], clip,
+                                                      body.get("platform"))
+                    return self.send_json(self.app.open_path(folder))
+                applog.info("share.prepare", "Share prepared in Studio", project_id=parts[2],
+                            platforms=body.get("platforms"))
+                return self.send_json(self.app.share_prepare(
+                    parts[2], clip, body.get("platforms"), body.get("text")))
             if parts[:2] == ["api", "youtube"] or parts[:2] == ["api", "uploads"] or (
                     len(parts) == 4 and parts[:2] == ["api", "projects"]
                     and parts[3] == "publish"):
@@ -1886,6 +1999,44 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "Not found."}, 404)
             return self.send_json(result)
         except (ValueError, KeyError, TypeError, OSError) as exc:
+            return self.send_json({"error": str(exc)}, 400)
+
+    def publishing_post(self, parts, body):
+        """Publishing accounts, settings and jobs. Secrets arrive only here
+        (token-checked POST from Studio) and go straight into the vault."""
+        pub = self.app.publisher
+        try:
+            if parts == ["api", "publishing", "preflight"]:
+                return self.send_json(pub.preflight(body.get("project_id"), body.get("clip"),
+                                                    body.get("destinations") or []))
+            if parts == ["api", "publishing", "publish"]:
+                return self.send_json(pub.publish(body.get("project_id"), body.get("clip"),
+                                                  body.get("destinations"),
+                                                  confirm=body.get("confirm") is True))
+            if len(parts) == 5 and parts[2] == "jobs" and parts[4] in ("retry", "cancel"):
+                if parts[4] == "retry":
+                    return self.send_json(pub.retry(
+                        parts[3], confirm_checked=body.get("confirm_checked") is True))
+                return self.send_json(pub.cancel(parts[3]))
+            if len(parts) == 4:
+                platform, action = parts[2], parts[3]
+                if action == "configure":
+                    return self.send_json(pub.configure(platform, body.get("values") or {}))
+                if action == "remove":
+                    return self.send_json(pub.remove_app(platform))
+                if action == "connect":
+                    return self.send_json({"url": pub.connect(platform)})
+                if action == "token":
+                    return self.send_json(pub.use_token(platform, body.get("token")))
+                if action == "disconnect":
+                    if platform not in publishing_service.ORDER:
+                        raise ValueError("Unknown platform.")
+                    return self.send_json(pub.disconnect(platform))
+                if action == "creator-info" and platform == "tiktok":
+                    return self.send_json(pub.adapters["tiktok"].creator_info())
+            return self.send_json({"error": "Not found."}, 404)
+        except (publishing_service.PublishError, ValueError, KeyError, TypeError,
+                OSError) as exc:
             return self.send_json({"error": str(exc)}, 400)
 
     def youtube_post(self, parts, body):
@@ -2177,6 +2328,8 @@ def make_server(root="projects", port=8765):
     server.app = Studio(root)
     # Resume uploads the user already approved (e.g. interrupted by a restart).
     server.app.kick_uploads()
+    # Publishing jobs resume from their last confirmed step.
+    server.app.publisher.start(server.server_port)
     # Phase 6: resume interrupted processing (setting) and arm the monitor.
     server.app.start_automation()
     return server

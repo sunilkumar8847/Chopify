@@ -331,7 +331,7 @@ def test_storage_panel_cleans_up_and_clips_stay_playable(browser, studio, monkey
         "name": "001-ab12-hook.mp4", "state": "uploaded", "video_id": "vid1",
         "youtube_status": "processed", "url": "https://youtube.com/shorts/vid1"}])
     open_studio(browser, studio)
-    browser.evaluate("showDashboard()")
+    browser.evaluate("showSettings()")   # panel moved in the UI redesign
     browser.wait("document.querySelectorAll('#storage-rows tr').length === 1", timeout=15)
     cards = browser.evaluate("document.querySelector('#storage-cards').textContent")
     assert "Final clips (kept)" in cards and "Safe to reclaim now" in cards
@@ -484,7 +484,7 @@ def test_ai_settings_panel_keeps_keys_secret_and_free_only_default(browser, stud
     monkeypatch.setenv("CHOPIFY_ENV_FILE", str(env))
     envconfig.load(force=True)
     open_studio(browser, studio)
-    browser.evaluate("showDashboard()")
+    browser.evaluate("showSettings()")   # panel moved in the UI redesign
     browser.wait("document.querySelectorAll('#ai-providers [data-provider]').length === 5",
                  timeout=15)
     form = "document.querySelector('#ai-mode-form')"
@@ -664,7 +664,7 @@ def test_live_session_starts_and_stops_from_the_dashboard(browser, studio, tmp_p
          str(obs / "rec.mkv")], stdin=subprocess.DEVNULL)
     try:
         open_studio(browser, studio)
-        browser.evaluate("showDashboard()")
+        browser.evaluate("showHome()")   # panel moved in the UI redesign
         browser.wait("document.querySelector('#live-sessions').textContent.includes('No live')",
                      timeout=15)
         browser.evaluate(
@@ -754,7 +754,7 @@ def test_discovery_search_attributes_youtube_and_add_never_downloads(browser, st
     monkeypatch.setattr(studio.app, "discovery",
                         lambda: discovery.Discovery(client, tmp_path / "disc"))
     open_studio(browser, studio)
-    browser.evaluate("showDashboard()")
+    browser.evaluate("showHome()")   # panel moved in the UI redesign
     browser.wait("document.querySelector('#discover-form')", timeout=15)
     browser.evaluate("(() => { const f = document.querySelector('#discover-form');"
                      " f.elements.q.value = 'GTA 6'; f.elements.live.checked = true;"

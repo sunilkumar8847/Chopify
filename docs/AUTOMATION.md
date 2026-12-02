@@ -1,8 +1,10 @@
 # Automation dashboard
 
-Open Studio (`python dashboard.py`) and press **▤ Dashboard** in the left
-rail, or go straight to <http://127.0.0.1:8765/#dashboard>. The badge on the
-button counts projects that need attention.
+Open Studio (`python dashboard.py`) and press **▤ Projects** in the left
+rail, or go straight to <http://127.0.0.1:8765/#dashboard> (`#projects` works
+too). The badge on the button counts projects that need attention. Channel
+monitoring, live sessions and video discovery are on **Home** under *More ways
+to start*; automation, AI and storage settings are in **Settings**.
 
 ## What it shows
 

@@ -70,6 +70,8 @@ def classify(rel):
         return "kept_metadata"
     if len(parts) == 2 and parts[0] == CLIPS and name.endswith(".meta.json"):
         return "kept_metadata"
+    if len(parts) == 2 and parts[0] == "share" and name == "share.json":
+        return "kept_metadata"          # Share Center history; packages are regenerable
     if parts[0] == "previews":
         return "previews"
     if parts[0] in _SOURCE_DIRS or (len(parts) == 1 and name.startswith(_SOURCE_PREFIXES)

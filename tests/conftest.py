@@ -59,11 +59,63 @@ def _scheduler_flag(monkeypatch, request):
                        "1" if request.node.get_closest_marker("scheduler") else "0")
 
 
+_REAL_LOGS = {}
+_SESSION_ENV = {}
+
+
+def _real_log_dir():
+    from pathlib import Path
+    return Path(__file__).resolve().parent.parent / "logs"
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "scheduler: run with the Phase 2 persistent scheduler (the default)")
     config.addinivalue_line(
         "markers", "compliance_default: run with external channel monitoring at its real default (off)")
+    # Session-wide isolation underneath the per-test fixtures above: a
+    # background thread that outlives its test (after monkeypatch restored the
+    # environment) still logs and keeps its config in temporary folders, never
+    # in the real logs/ folder or %APPDATA%\Chopify.
+    import os
+    import tempfile
+    session = tempfile.mkdtemp(prefix="chopify-tests-")
+    for name, sub in (("CHOPIFY_LOG_DIR", "logs"), ("CHOPIFY_CONFIG", "config")):
+        _SESSION_ENV[name] = os.environ.get(name)
+        os.makedirs(os.path.join(session, sub), exist_ok=True)
+        os.environ[name] = os.path.join(session, sub)
+    # Remember the size of the real log files to check the end of the run.
+    real = _real_log_dir()
+    if real.is_dir():
+        for path in real.glob("*.jsonl"):
+            _REAL_LOGS[path.name] = path.stat().st_size
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Fail the run if this test process wrote a line to the real logs.
+    Only lines with this process id count: a Studio you are running at the
+    same time keeps writing its own lines there."""
+    import os
+    for name, value in _SESSION_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    real = _real_log_dir()
+    if not real.is_dir():
+        return
+    marker = f'"pid": {os.getpid()},'
+    leaked = []
+    for path in real.glob("*.jsonl"):
+        with path.open("rb") as handle:
+            handle.seek(_REAL_LOGS.get(path.name, 0))
+            leaked += [line for line in handle.read().decode("utf-8", "replace").splitlines()
+                       if marker in line]
+    if leaked:
+        print(f"\nTests wrote {len(leaked)} line(s) to the real logs folder {real}:")
+        for line in leaked[:5]:
+            print("  " + line[:200])
+        session.exitstatus = 1
 
 
 ENV_NAMES = ("GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "NVIDIA_API_KEY",
@@ -81,3 +133,16 @@ def _isolated_env_file(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("CHOPIFY_ENV_FILE", str(tmp_path_factory.mktemp("env") / ".env"))
     import envconfig
     envconfig.load(force=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_publishing(monkeypatch):
+    # Publishing adapters reach the network only through
+    # publishing.transport.request. Tests inject a fake transport; anything
+    # that falls through to the real one fails instead of contacting
+    # Instagram, TikTok, X or a storage service (no posts, no API credits).
+    from publishing import transport
+
+    def blocked(method, url, headers=None, body=None, timeout=None):
+        raise AssertionError(f"Test tried to reach the network: {method} {url.split('?')[0]}")
+    monkeypatch.setattr(transport, "default", blocked)

@@ -95,11 +95,11 @@ session and resuming an interrupted upload are part of that single call and
 are not counted again.
 
 Separately, Chopify has its **own safety limit of 6 uploads per day**
-(change it in the YouTube panel). It counts uploads that actually started
+(change it in Settings → YouTube account). It counts uploads that actually started
 and is independent of YouTube's quota: with the defaults the safety limit,
 not YouTube, decides how many clips go up per day.
 
-The YouTube panel shows all three counters and when they reset. Chopify never
+Settings → YouTube account shows all three counters and when they reset. Chopify never
 starts an upload that would exceed any of them; the clip shows "Waiting for
 YouTube quota" and continues automatically after the reset. If YouTube itself
 reports an exhausted quota, or that the channel reached its daily upload

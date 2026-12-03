@@ -90,6 +90,10 @@ def test_campaign_workspace_create_upload_restart_duplicate_remove(browser, tmp_
     try:
         browser.goto(httpd.base + f"/#campaigns/{cid}",
                      wait_for="typeof state !== 'undefined' && state.token")
+        # the profile is complete, so the campaign opens on its next step
+        browser.wait("!document.querySelector('#campaign-req').hidden")
+        assert browser.evaluate("document.querySelector('#tab-profile').dataset.state") == "done"
+        browser.evaluate("document.querySelector('#tab-profile').click()")
         browser.wait("!document.querySelector('#campaign-form').hidden")
         assert browser.evaluate("document.querySelector('#cf-brief').value") == BRIEF.replace("\r\n", "\n")
         saved = campaigns.load(cid)

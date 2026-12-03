@@ -2563,10 +2563,29 @@ progress::-moz-progress-bar {
   border-radius: var(--r-xl);
   background: #07090d;
 }
+/* The video fills the stage box exactly and draws its whole frame inside it
+   (contain): a 9:16 Short is never cropped or zoomed, and the space around
+   it stays dark. A portrait or square clip gets a taller stage (set from the
+   clip's own size in app.js), still never taller than the viewport. */
 .player-wrap video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  background: #000;
+  object-fit: contain;
+  background: #07090d;
+}
+.player-wrap[data-shape="portrait"] {
+  aspect-ratio: auto;
+  height: min(78vh, 900px);
+  height: min(78dvh, 900px);
+  max-height: none;
+}
+.player-wrap[data-shape="square"] {
+  aspect-ratio: auto;
+  height: min(70vh, 760px);
+  height: min(70dvh, 760px);
+  max-height: none;
 }
 .player-wrap p {
   position: absolute;
@@ -3081,7 +3100,7 @@ progress::-moz-progress-bar {
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   opacity: 0.85;
   transition: opacity var(--t-med) var(--ease), transform var(--t-med) var(--ease);
 }
@@ -3363,6 +3382,41 @@ progress::-moz-progress-bar {
 .campaign-tabs {
   justify-self: start;
   margin: 0;
+}
+/* Campaign steps: 1 Profile -> 2 Requirements -> 3 Production. A done step
+   shows a check, the next step to do is outlined in violet. */
+.campaign-tabs [role="tab"] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+}
+.step-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.campaign-tabs [data-state="current"] .step-mark {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.campaign-tabs [data-state="done"] .step-mark {
+  border-color: var(--success-line);
+  background: var(--success-soft);
+  color: var(--success);
+}
+.campaign-steps {
+  margin: calc(-1 * var(--s2)) 0 0;
+  color: var(--text-muted);
+  font-size: var(--fs-small);
 }
 .req-badge {
   min-height: 18px;
@@ -3738,7 +3792,7 @@ progress::-moz-progress-bar {
   width: 90px;
   height: 160px;
   flex: none;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: var(--r-md);
   background: var(--bg);
 }
@@ -3859,7 +3913,7 @@ progress::-moz-progress-bar {
   width: 100%;
   height: auto;
   aspect-ratio: 4 / 5;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: 0;
   background: #07090d;
   color: var(--text-muted);

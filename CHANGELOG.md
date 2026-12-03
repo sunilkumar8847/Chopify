@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Shorts play whole in Studio; Campaigns guide Profile -> Requirements -> Production
+- Studio player: a 9:16 clip was shown zoomed in - the video element took its
+  height from its width (`height: 100%` did not resolve in the 16:9 stage), so
+  a portrait clip was taller than the stage and the stage cut off its top and
+  bottom. The video now fills the stage box exactly with `object-fit:
+  contain`, centred on a dark background; portrait and square clips get a
+  taller stage (never taller than the viewport), 16:9 clips keep the full
+  width. `playsinline` keeps mobile playback in the page; the native
+  controls are unchanged. Clip thumbnails (Studio, Campaign production, Share)
+  show the whole frame too. Rendered files are never changed.
+- Campaigns work as numbered steps: a check marks a completed step, the next
+  step is outlined, and a line says what is left. Saving a profile that now
+  has a name, brief and platform opens Requirements; approving the
+  requirements opens Production. A failed or incomplete save stays on the
+  step with the error (an incomplete profile is still saved), typing never
+  moves you, re-saving a completed step does not redirect, and Save/Approve
+  run once per click. Opening a campaign shows its next incomplete step; every
+  step stays one click away.
+
 ### At least three candidate clips, and campaign videos open their project
 - Minimum-three policy (`minimum_clips.py`): when the AI judge accepts fewer
   than three clips - or none, or does not answer - the best remaining distinct

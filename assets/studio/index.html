@@ -91,13 +91,19 @@
             <p id="campaign-empty" class="panel muted">
               Create a campaign, or choose one on the left.
             </p>
-            <div id="campaign-tabs" class="campaign-tabs" role="tablist" hidden>
-              <button type="button" role="tab" id="tab-profile" aria-selected="true">Profile</button>
-              <button type="button" role="tab" id="tab-requirements" aria-selected="false">
-                Requirements <span id="tab-req-badge" class="req-badge"></span>
+            <div id="campaign-tabs" class="campaign-tabs" role="tablist" aria-label="Campaign steps" hidden>
+              <button type="button" role="tab" id="tab-profile" data-step="profile" data-state="current" aria-selected="true">
+                <span class="step-mark" aria-hidden="true">1</span>Profile<span class="sr-only step-state"></span>
               </button>
-              <button type="button" role="tab" id="tab-production" aria-selected="false">Production</button>
+              <button type="button" role="tab" id="tab-requirements" data-step="requirements" data-state="todo" aria-selected="false">
+                <span class="step-mark" aria-hidden="true">2</span>Requirements<span class="sr-only step-state"></span>
+                <span id="tab-req-badge" class="req-badge"></span>
+              </button>
+              <button type="button" role="tab" id="tab-production" data-step="production" data-state="todo" aria-selected="false">
+                <span class="step-mark" aria-hidden="true">3</span>Production<span class="sr-only step-state"></span>
+              </button>
             </div>
+            <p id="campaign-steps" class="campaign-steps" aria-live="polite" hidden></p>
             <section id="campaign-prod" class="panel campaign-prod" aria-labelledby="prod-title" hidden>
               <div class="panel-title">
                 <h2 id="prod-title">Campaign production</h2>
@@ -658,7 +664,7 @@
           <div class="review-column">
             <p id="player-label" class="player-label" aria-live="polite" hidden></p>
             <div class="player-wrap">
-              <video id="source-player" controls preload="metadata"></video>
+              <video id="source-player" controls playsinline preload="metadata"></video>
               <div
                 id="caption-overlay"
                 class="caption-overlay caption-bottom"

@@ -1712,9 +1712,18 @@ $("#source-player").addEventListener("timeupdate", () => {
 $("#source-player").addEventListener("seeked", () =>
   updateCaptionOverlay(true),
 );
-$("#source-player").addEventListener("loadedmetadata", () =>
-  updateCaptionOverlay(true),
-);
+// The stage takes the shape of what is playing (style.css): a 9:16 Short
+// gets a tall stage, a 16:9 clip the usual one; the file is never changed.
+function setPlayerShape() {
+  const player = $("#source-player");
+  const ratio = player.videoHeight ? player.videoWidth / player.videoHeight : 0;
+  player.closest(".player-wrap").dataset.shape =
+    !ratio ? "" : ratio < 0.9 ? "portrait" : ratio > 1.1 ? "landscape" : "square";
+}
+$("#source-player").addEventListener("loadedmetadata", () => {
+  setPlayerShape();
+  updateCaptionOverlay(true);
+});
 window.addEventListener("resize", () => {
   state.captionKey = "";
   updateCaptionOverlay(true);
@@ -3409,7 +3418,12 @@ $("#campaign-list").addEventListener(
 async function openCampaign(id) {
   const data = await api(`/api/campaigns/${id}`);
   history.replaceState(null, "", `#campaigns/${id}`);
+  const another = reqState.campaign !== data.id;
   showCampaignForm(data);
+  // A campaign opened from the list shows its next incomplete step (its
+  // completed steps stay one click away); re-showing the same campaign keeps
+  // the step the user is on.
+  if (another) await goToCampaignStep(nextCampaignStep(data));
 }
 function showCampaignForm(data) {
   campaignState.current = data;
@@ -3508,23 +3522,49 @@ $("#campaign-new").addEventListener(
     notice(`Campaign "${data.name}" created.`);
   }),
 );
+let campaignSaving = false;
 $("#campaign-form").addEventListener(
   "submit",
   safe(async (event) => {
     event.preventDefault();
     const current = campaignState.current;
-    if (!current) return;
+    if (!current || campaignSaving) return;      // one save at a time
+    campaignSaving = true;
+    const button = $("#campaign-save");
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
     campaignError("");
     try {
-      const data = await api(`/api/campaigns/${current.id}/save`, {
-        fields: campaignFields(),
-        revision: current.revision,
-      });
-      showCampaignForm(data);
+      const wasComplete = !profileMissing(current).length;
+      const sent = campaignFields();
+      let data;
+      try {
+        data = await api(`/api/campaigns/${current.id}/save`, {
+          fields: sent,
+          revision: current.revision,
+        });
+      } catch (error) {
+        return campaignError(error.message);      // stay, keep every edit
+      }
+      // Typing during the save is kept (and stays unsaved), never advanced past.
+      const typedSince = JSON.stringify(campaignFields()) !== JSON.stringify(sent);
+      if (typedSince) keepCampaignEdits(data);
+      else showCampaignForm(data);
       await loadCampaignList();
-      notice("Campaign saved.");
-    } catch (error) {
-      campaignError(error.message);
+      const missing = profileMissing(data);
+      if (missing.length) {
+        notice("Campaign saved.");
+        campaignError(`Saved. To continue to Requirements, add ${missing.join(", ").replace(/, ([^,]*)$/, " and $1")}.`);
+      } else if (!wasComplete && !typedSince && campaignState.current?.id === data.id) {
+        await goToCampaignStep("requirements");
+        notice("Profile complete. Next: analyze the brief and approve the requirements.");
+      } else {
+        notice("Campaign saved.");
+      }
+    } finally {
+      campaignSaving = false;
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
     }
   }),
 );
@@ -3672,6 +3712,59 @@ function campaignTab(name) {
     $(panel).hidden = name !== key || !open;
   }
   if (name !== "production") clearTimeout(prodState.poll);
+  renderCampaignSteps();
+}
+
+/* Campaign steps: Profile -> Requirements -> Production. A step is complete
+   when it is saved: Profile when the saved campaign has a name, a brief and a
+   platform (Requirements analyses the brief for those platforms);
+   Requirements when they are approved (only approved requirements are used).
+   Only a successful save that completes a step opens the next one. */
+const CAMPAIGN_STEPS = ["profile", "requirements", "production"];
+function profileMissing(c) {
+  const missing = [];
+  if (!c?.name?.trim()) missing.push("a name");
+  if (!c?.brief?.trim()) missing.push("the campaign brief");
+  if (!c?.platforms?.length) missing.push("at least one platform");
+  return missing;
+}
+function requirementsApproved(c) {
+  if (reqState.campaign === c?.id && reqState.data) return Boolean(reqState.data.approved);
+  return Boolean(c?.requirements_review?.approved);
+}
+function campaignStepsDone(c) {
+  return { profile: !profileMissing(c).length, requirements: requirementsApproved(c), production: false };
+}
+function nextCampaignStep(c) {
+  const done = campaignStepsDone(c);
+  return CAMPAIGN_STEPS.find((step) => !done[step]);
+}
+function renderCampaignSteps() {
+  const c = campaignState.current;
+  const line = $("#campaign-steps");
+  line.hidden = !c;
+  if (!c) return;
+  const done = campaignStepsDone(c);
+  const next = nextCampaignStep(c);
+  CAMPAIGN_STEPS.forEach((step, i) => {
+    const tab = $(`#tab-${step}`);
+    tab.dataset.state = done[step] ? "done" : step === next ? "current" : "todo";
+    tab.querySelector(".step-mark").textContent = done[step] ? "✓" : String(i + 1);
+    tab.querySelector(".step-state").textContent =
+      done[step] ? " (complete)" : step === next ? " (next step)" : "";
+  });
+  line.textContent = !done.profile
+    ? "Step 1 of 3 · Profile: add the campaign name, brief and platforms, then save."
+    : !done.requirements
+      ? "Profile complete · Step 2 of 3 · Requirements: analyze the brief, review and approve."
+      : "Profile and Requirements complete · Step 3 of 3 · Production: add videos and find campaign clips.";
+}
+// Open a step without the leave-confirmations: used after a successful save
+// (nothing is unsaved then) and when a campaign is opened.
+async function goToCampaignStep(step) {
+  campaignTab(step);
+  if (step === "requirements") await loadRequirements();
+  if (step === "production") await loadProduction();
 }
 function currentCampaignTab() {
   return !$("#campaign-req").hidden ? "requirements" : !$("#campaign-prod").hidden ? "production" : "profile";
@@ -3717,6 +3810,7 @@ async function loadRequirements() {
   reqState.doc = doc ? structuredClone(doc) : null;
   reqState.dirty = false;
   renderRequirements();
+  renderCampaignSteps();
   if (data.job?.status === "running") pollAnalysis();
 }
 
@@ -3999,16 +4093,24 @@ async function saveRequirements() {
   await loadRequirements();
   return draft;
 }
+let reqBusy = false;                 // one requirements save/approval at a time
 $("#req-save").addEventListener("click", safe(async () => {
+  if (reqBusy) return;
+  reqBusy = true;
   reqError("");
   try {
     await saveRequirements();
     notice("Requirements saved.");
   } catch (error) {
     reqError(error.message);
+  } finally {
+    reqBusy = false;
   }
 }));
 $("#req-approve").addEventListener("click", safe(async () => {
+  if (reqBusy) return;
+  reqBusy = true;
+  $("#req-approve").setAttribute("aria-busy", "true");
   reqError("");
   try {
     if (reqState.dirty) await saveRequirements();
@@ -4039,9 +4141,18 @@ $("#req-approve").addEventListener("click", safe(async () => {
     reqState.view = "approved";
     await loadRequirements();
     await loadCampaignList();
-    notice("Requirements approved.");
+    // Approving completes the step: Production is next.
+    if (campaignState.current?.id === id && reqState.data?.approved) {
+      await goToCampaignStep("production");
+      notice("Requirements approved. Next: add videos and find campaign clips.");
+    } else {
+      notice("Requirements approved.");
+    }
   } catch (error) {
     reqError(error.message);
+  } finally {
+    reqBusy = false;
+    $("#req-approve").removeAttribute("aria-busy");
   }
 }));
 $("#req-edit-approved").addEventListener("click", safe(async () => {

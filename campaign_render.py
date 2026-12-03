@@ -77,12 +77,22 @@ def derive(ctx):
 
     r = first("editing.aspect_ratio")
     if r:
-        if r["value"] in ASPECTS:
-            s["aspect"] = r["value"]
+        # The value, else the instruction: a value copied from an instruction
+        # that states no ratio (the editor's "New requirement") is not a
+        # ratio. The stored requirement itself is never changed here.
+        import campaign_requirements
+        ratio = (campaign_requirements.aspect_ratio(r["value"])
+                 or campaign_requirements.aspect_ratio(r["instruction"]))
+        if ratio in ASPECTS:
+            s["aspect"] = ratio
             sources["aspect"] = r["instruction"]
-        else:
-            notes.append(f"Aspect ratio '{r['value']}' is not one Chopify renders (9:16, 16:9, "
+        elif ratio:
+            notes.append(f"Aspect ratio '{ratio}' is not one Chopify renders (9:16, 16:9, "
                          "1:1); 9:16 is used. Choose one below.")
+        else:
+            notes.append(f"The aspect-ratio requirement \"{str(r['instruction'])[:80]}\" states "
+                         "no ratio (9:16, 16:9 or 1:1); 9:16 is used. Edit the requirement "
+                         "in Requirements or choose one below.")
     r = first("editing.resolution")
     if r:
         m = re.fullmatch(r"(\d{3,4})x(\d{3,4})", str(r["value"]))

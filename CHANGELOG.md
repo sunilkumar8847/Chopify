@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### At least three candidate clips, and campaign videos open their project
+- Minimum-three policy (`minimum_clips.py`): when the AI judge accepts fewer
+  than three clips - or none, or does not answer - the best remaining distinct
+  candidates are added as **Lower confidence** suggestions: first the moments
+  the judge scored below the threshold, then the rule-scored windows Chopify
+  already found from the transcript, audio and visual signals, then shorter
+  sentence windows. No AI model is called again. Scores are never changed (a
+  4.2 stays 4.2); suggestions are distinct (at most 30% overlap, no repeated
+  text), spread over the video, inside the clip length limits, never mostly
+  silence or a break screen. A video that cannot give three valid clips says
+  why instead of inventing clips. Studio shows "No high-confidence moments
+  found. Showing the 3 best available clips instead." A cached selection made
+  before this change gets the suggestions on the next Find clips without
+  selecting again. The policy is applied once per selection
+  (`minimum_policy` in `selection.json`): clips you delete or edit afterwards
+  are never topped up again, Export never changes the clip list (a picked
+  clip number is always your clip), existing clips keep their rank, and
+  moments the campaign excludes are never suggested. The command line
+  (`score_clips.py`) is unchanged.
+- Campaigns > Production > "Add and find campaign clips" now opens the new
+  project in Clip Studio using the ID the server returned. The button is
+  disabled with "Adding video..." while the request runs, a second click never
+  creates a second project, a retry of a request that already succeeded
+  returns the same project, and a failure keeps you on the campaign with the
+  server's error.
+- Campaign aspect ratio: a requirement without a ratio (the editor's "New
+  requirement" placeholder had been copied into the value) is no longer read
+  as an aspect ratio; the ratio is read from the value or the instruction,
+  "vertical/portrait", "square" and "landscape" are understood, and the stored
+  requirement is never rewritten.
+
 ### Studio redesign (minimal dark design system)
 - One design system in `assets/studio/style.css`, after the reference designs
   (Share Center, Clip Studio, Navigation, visual identity): navy-slate

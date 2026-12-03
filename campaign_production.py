@@ -49,6 +49,8 @@ def candidates(path, campaign_id):
                     "matched": fit.get("matched") or [], "unmet": fit.get("unmet") or [],
                     "evidence": fit.get("evidence") or [], "notes": fit.get("notes") or [],
                     "campaign": bool(fit) and fit.get("campaign_id") == campaign_id,
+                    # minimum-three policy: a lower-confidence suggestion
+                    "fallback": bool(seg.get("fallback")),
                     "hook_line": (seg.get("story") or {}).get("hook_line")})
     return {"campaign_selection": fresh, "selection": {
         k: selection.get(k) for k in ("mode", "candidates", "passing", "threshold", "warnings",

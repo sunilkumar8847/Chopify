@@ -1648,7 +1648,7 @@ def select(workdir, min_score=8.0, max_clips=None, preferred_len=None,
            band=None, llm=None, host=OLLAMA_HOST, mode="heuristic",
            highlights=False, llm_provider=None, embed_model=None,
            judge_provider=None, duration_mode="fixed", min_len=15,
-           max_len=300, aspect=None):
+           max_len=300, aspect=None, minimum=None):
     """Read candidates.json, write segments.json and selection.json.
 
     ``highlights=True`` runs the Phase 2 stage (shortlist, AI judge, near-
@@ -1658,8 +1658,13 @@ def select(workdir, min_score=8.0, max_clips=None, preferred_len=None,
     ``duration_mode="auto"`` (Phase 3) then adjusts each selected clip's start
     and end so it keeps its setup and payoff (see boundaries.py); "fixed"
     keeps the discovered boundaries exactly.
+
+    ``minimum`` (the Studio passes 3; see minimum_clips.py): when fewer clips
+    reach ``min_score``, the best remaining distinct candidates are added as
+    lower-confidence suggestions with their real scores.
     """
     workdir = Path(workdir)
+    user_max_clips = max_clips
     candidates, discovery = load_candidates(workdir)
     effective_band = (evidence.profile_band(
         discovery.get("content_profile", "mixed"))
@@ -1705,6 +1710,10 @@ def select(workdir, min_score=8.0, max_clips=None, preferred_len=None,
         evidence_available=discovery.get("evidence_available"))
     if highlight_info is not None:
         stats["highlights"] = highlight_info
+    if minimum:
+        segments, stats = _minimum_top_up(
+            workdir, segments, stats, deduped, candidates, transcript,
+            user_max_clips, min_len, max_len, aspect, discovery)
     if duration_mode == "auto":
         import boundaries
         sentences = sentenceize((transcript or {}).get("words") or [])
@@ -1721,6 +1730,8 @@ def select(workdir, min_score=8.0, max_clips=None, preferred_len=None,
 
             def verify(segment, first, last):
                 """Keep a shortened clip only if the AI judge still likes it."""
+                if segment.get("fallback"):
+                    return False      # a suggestion is never judged again (no AI cost)
                 before = (segment.get("judge") or {}).get("llm_score")
                 if before is None:
                     return True
@@ -1746,6 +1757,63 @@ def select(workdir, min_score=8.0, max_clips=None, preferred_len=None,
     _write_json(workdir / "segments.json", segments)
     _write_json(workdir / "selection.json", stats)
     return segments, mode
+
+
+def _minimum_top_up(workdir, segments, stats, judged, candidates, transcript,
+                    max_clips, min_len, max_len, aspect, discovery):
+    """Add lower-confidence suggestions until the minimum is reached."""
+    import boundaries
+    import minimum_clips
+    need = minimum_clips.target(max_clips)
+    stats = {**stats, "minimum_policy": minimum_clips.VERSION}
+    if len(segments) >= need:
+        return segments, stats
+    if transcript is None:
+        try:
+            transcript = json.loads((Path(workdir) / "transcript.json").read_text(
+                encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            transcript = {}
+    words = [w for w in (transcript.get("words") or [])
+             if isinstance(w, dict) and "start" in w and "end" in w]
+    duration = (discovery.get("source_duration") or transcript.get("duration"))
+    try:
+        scene_list = json.loads((Path(workdir) / "scenes.json").read_text(
+            encoding="utf-8"))["scenes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        scene_list = []
+    shown = {(round(float(s["start"]), 2), round(float(s["end"]), 2)) for s in segments}
+    judged_rest = [c for c in judged
+                   if (round(float(c["start"]), 2), round(float(c["end"]), 2)) not in shown]
+    ai = bool((stats.get("highlights") or {}).get("judged"))
+    pools = [("relaxed", "scored below the normal threshold"
+              + (" after the AI judge" if ai else ""), judged_rest),
+             ("rule_based", "found from the transcript, audio and visual signals "
+                            "without reaching the threshold", candidates),
+             ("rule_based", "found from the transcript (a shorter window) without "
+                            "reaching the threshold",
+              lambda: minimum_clips.window_pool(words, min_len,
+                                                boundaries.ceiling(max_len, aspect)))]
+    added, skipped = minimum_clips.top_up(
+        segments, pools, need - len(segments), words, scene_list, duration,
+        min_len, boundaries.ceiling(max_len, aspect))
+    new = []
+    for rank, a in enumerate(added, len(segments) + 1):
+        source = a["_source"]
+        score_source = ("AI judge + rule score" if (source.get("judge") or {}).get("llm_score")
+                        is not None else "automatic rule score (transcript, audio, visual)")
+        record = minimum_clips.mark(_public_segment(_validated_candidate(source)),
+                                    a["level"], a["why"], score_source)
+        record["rank"] = rank
+        new.append(record)
+    levels = {}
+    for a in added:
+        levels[a["level"]] = levels.get(a["level"], 0) + 1
+    stats["fallback"] = minimum_clips.summary(
+        len(segments), new, need, duration, min_len, skipped, levels,
+        considered=len(judged) + len(candidates) + len(segments))
+    minimum_clips._report(stats["fallback"])
+    return sorted(segments + new, key=lambda s: (float(s["start"]), float(s["end"]))), stats
 
 
 def refresh_hooks(segments, words):

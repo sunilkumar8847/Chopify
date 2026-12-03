@@ -542,6 +542,24 @@ def not_a_duration(item):
     return bool(_NOT_TIME.search(text)) and not _TIME_UNIT.search(text)
 
 
+ASPECT_WORDS = ((re.compile(r"\b(vertical|portrait|shorts?|reels?|tiktok)\b", re.I), "9:16"),
+                (re.compile(r"\b(square)\b", re.I), "1:1"),
+                (re.compile(r"\b(landscape|horizontal|widescreen)\b", re.I), "16:9"))
+
+
+def aspect_ratio(text):
+    """'9:16' from "9:16", "9x16" or words like vertical/square/landscape;
+    None when the text states no ratio (e.g. the editor's "New requirement")."""
+    text = str(text or "")
+    m = re.search(r"(\d+)\s*[:x/]\s*(\d+)", text)
+    if m:
+        return f"{m[1]}:{m[2]}"
+    for pattern, ratio in ASPECT_WORDS:
+        if pattern.search(text):
+            return ratio
+    return None
+
+
 def normalize(category, value):
     """(normalized value, problem or None)."""
     if isinstance(value, (list, int, float)) and not isinstance(value, bool):
@@ -554,8 +572,7 @@ def normalize(category, value):
         seconds = _seconds(text) if re.search(r"\d", text) else None
         return (seconds if seconds is not None else text), None
     if category == "editing.aspect_ratio":
-        m = re.search(r"(\d+)\s*[:x/]\s*(\d+)", text)
-        return (f"{m[1]}:{m[2]}" if m else text), None
+        return aspect_ratio(text) or text, None
     if category == "editing.resolution":
         m = re.search(r"(\d{3,4})\s*[x×*]\s*(\d{3,4})", text)
         if m:

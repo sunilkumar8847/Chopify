@@ -260,7 +260,15 @@ def test_existing_youtube_project_reuses_its_files(tmp_path, monkeypatch):
         "cached source, transcript and candidates are reused"
     after = {p.name: p.stat().st_mtime_ns for p in path.iterdir() if p.is_file()
              and p.name not in {"project.json", "job.log"}}
-    assert {k: after[k] for k in before} == before, "stored data untouched"
+    # The minimum-three policy may add marked suggestions once to a selection
+    # with fewer than three clips; everything else is reused untouched.
+    picked = {"segments.json", "selection.json"}
+    kept = {k: after[k] for k in before if k not in picked}
+    unchanged = {k: v for k, v in before.items() if k not in picked}
+    assert kept == unchanged, "stored data untouched"
+    segments = projects.read_json(path / "segments.json")
+    mine = [(s["start"], s["end"], s["hook"]) for s in segments if not s.get("fallback")]
+    assert mine == [(100.0, 130.0, "h")], "your clip is kept"
 
 
 def _made_project(tmp_path, monkeypatch, fast):

@@ -924,6 +924,15 @@ const DISCOVERY_STATUS = {
   all_rejected: "Every moment the AI found was rejected",
   below_threshold: "Moments were found but none reached the threshold",
 };
+// What the AI judge did, worded for a selection that shows lower-confidence
+// suggestions (never "no moments" while clips are shown).
+const FALLBACK_JUDGE_STATUS = {
+  empty: "no part had a strong moment",
+  all_rejected: "every moment it proposed was rejected",
+  below_threshold: "its moments stayed below the quality threshold",
+  ai_failed: "it did not answer; these clips come from automatic scoring",
+  partial: "some parts were not judged yet",
+};
 function renderDiscovery(detail) {
   const box = $("#discovery-details");
   const selection = detail.selection || {};
@@ -933,7 +942,11 @@ function renderDiscovery(detail) {
     return;
   }
   const bad = !["ok"].includes(d.status);
-  $("#discovery-headline").innerHTML = `Discovery details · <span class="${bad ? "discovery-status-bad" : ""}">${escapeHTML(DISCOVERY_STATUS[d.status] || d.status)}</span> · ${d.raw_moments} moments found, ${d.strong + d.good} selected, ${d.needs_review} for review, ${d.rejected} rejected`;
+  const fallback = selection.fallback && selection.fallback.added ? selection.fallback : null;
+  const statusText = fallback && bad
+    ? `${fallback.message}${["ai_failed", "partial"].includes(d.status) ? ` (${DISCOVERY_STATUS[d.status]})` : ""}`
+    : DISCOVERY_STATUS[d.status] || d.status;
+  $("#discovery-headline").innerHTML = `Discovery details · <span class="${bad ? "discovery-status-bad" : ""}">${escapeHTML(statusText)}</span> · ${d.raw_moments} moments found, ${d.strong + d.good} selected, ${d.needs_review} for review, ${d.rejected} rejected`;
   const cov = d.coverage || {};
   const sig = d.signals || {};
   const pct = (v) => (Number.isFinite(Number(v)) ? `${Math.round(Number(v) * 100)}%` : "–");
@@ -1060,7 +1073,20 @@ function renderSelectionSummary(detail) {
       : null;
   const lines = [];
   const diag = selection.diagnostics;
-  if (!passing && diag && diag.status !== "below_threshold") {
+  // Minimum-three policy: lower-confidence suggestions with their real scores.
+  const fallback = selection.fallback || null;
+  if (fallback && fallback.added) {
+    lines.push(fallback.message);
+    lines.push(
+      "Clips marked Lower confidence did not reach the normal quality bar; their scores are real. Review them before export.",
+    );
+  }
+  if (fallback && fallback.limitation) lines.push(fallback.limitation);
+  if (fallback && fallback.added && !passing) {
+    if (scores.length)
+      lines.push(`Scores ${Math.min(...scores).toFixed(1)}-${Math.max(...scores).toFixed(1)}.`);
+    if (diag) lines.push(`AI judge: ${FALLBACK_JUDGE_STATUS[diag.status] || diag.status}. Open Discovery details below.`);
+  } else if (!passing && diag && diag.status !== "below_threshold") {
     // Story mode: say what actually happened instead of blaming the score.
     lines.push(`${DISCOVERY_STATUS[diag.status] || diag.status}.`);
     if (diag.status === "partial" || diag.status === "ai_failed")
@@ -1210,7 +1236,7 @@ function renderDetail() {
           const i = start + offset;
           const rank = Number.isFinite(Number(c.rank)) ? Number(c.rank) : i + 1;
           const duration = Number(c.duration ?? c.end - c.start);
-          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta"><span class="score-pill" data-tier="${Number(c.overall) >= 8 ? "strong" : Number(c.overall) >= 6.5 ? "good" : "weak"}">${Number(c.overall).toFixed(1)}/10</span> #${rank} · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div>${breakdownLine(c)}<div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))}${Array.isArray(c.boundaries.original) && c.boundaries.original.length === 2 ? ` (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})` : ""}</p>` : ""}</details></div><button type="button" data-play="${i}">▶ Watch</button></article>`;
+          return `<article class="candidate" data-index="${i}"><input type="checkbox" aria-label="Select clip ${i + 1}" data-select="${i + 1}" ${state.selected.has(i + 1) ? "checked" : ""}><div><div class="candidate-title"><input aria-label="Clip ${i + 1} title" data-field="hook" value="${escapeHTML(c.hook)}"></div><div class="candidate-meta"><span class="score-pill" data-tier="${Number(c.overall) >= 8 ? "strong" : Number(c.overall) >= 6.5 ? "good" : "weak"}">${Number(c.overall).toFixed(1)}/10</span>${c.fallback ? ` <span class="scene-tag" data-confidence="low" title="${escapeHTML(c.fallback.why || "")}">${escapeHTML(c.fallback.label || "Lower confidence")}</span>` : ""} #${rank} · ${formatDuration(duration)}${c.similarity !== undefined ? " · SEMANTIC " + Number(c.similarity).toFixed(2) : ""}${c.scene ? ` · <span class="scene-tag" data-scene="${escapeHTML(c.scene)}">${escapeHTML(c.scene.replace("_", " "))}</span>` : ""}</div>${breakdownLine(c)}<div class="candidate-time"><label>Start (seconds)<input data-field="start" type="number" min="0" step="0.01" value="${c.start}"></label><label>End (seconds)<input data-field="end" type="number" min="0" step="0.01" value="${c.end}"></label></div><details class="candidate-reason"><summary>Why this clip</summary><p>${escapeHTML(c.reason || "")}</p><pre>${escapeHTML(JSON.stringify(c.score_parts || {}, null, 2))}</pre>${c.judge?.scores ? `<pre>${escapeHTML(JSON.stringify({ ai_judge: c.judge.model, verdict: c.judge.verdict, ai_score: c.judge.llm_score, rule_score: c.judge.rule_score, ...c.judge.scores }, null, 2))}</pre>` : ""}${c.evidence ? `<pre>${escapeHTML(JSON.stringify(c.evidence, null, 2))}</pre>` : ""}${c.boundaries?.notes?.length ? `<p>Length: ${escapeHTML(c.boundaries.notes.join("; "))}${Array.isArray(c.boundaries.original) && c.boundaries.original.length === 2 ? ` (was ${formatDuration(c.boundaries.original[1] - c.boundaries.original[0])})` : ""}</p>` : ""}</details></div><button type="button" data-play="${i}">▶ Watch</button></article>`;
         })
         .join("")
     : '<p class="muted">Find clips to see candidates here. You can adjust selection and timing before export.</p>';
@@ -4154,6 +4180,7 @@ function projectCardHTML(p) {
         <span class="req-text">${escapeHTML(it.title || "Clip")}</span>
         <span class="hint">${clock(it.start)}-${clock(it.end)} · ${it.duration.toFixed(1)} s</span>
         ${chip("conf", `score ${Number(it.score).toFixed(1)}`)}
+        ${it.fallback ? chip("ambiguous", "Lower confidence") : ""}
         ${it.relevance != null ? chip(it.relevance >= 6 ? "confirmed" : "ambiguous", `campaign fit ${it.relevance}/10`) : ""}
       </summary>
       <p>${escapeHTML(it.explanation || "")}</p>
@@ -4230,19 +4257,43 @@ $("#campaign-prod").addEventListener("click", safe(async (event) => {
     prodError(error.message);
   }
 }));
+// Add a new video to the campaign, then open the project the server created
+// (its returned ID, never a guess). One request at a time: a second click
+// while it runs does nothing, and a retry after success gets the same project.
+let prodAdding = false;
 $("#prod-add-video").addEventListener("click", safe(async () => {
+  if (prodAdding) return;
   prodError("");
   const source = $("#prod-source-input").value.trim();
   if (!source) return prodError("Enter a video file path or URL.");
+  const button = $("#prod-add-video");
+  const label = button.textContent;
+  prodAdding = true;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.textContent = "Adding video…";
+  let project;
   try {
-    const project = await api(`/api/campaigns/${campaignState.current.id}/videos`, { source });
-    $("#prod-source-input").value = "";
-    prodState.open.add(project.id);
-    notice("Video added; campaign-aware discovery started.");
-    await loadProduction();
+    project = await api(`/api/campaigns/${campaignState.current.id}/videos`, { source });
   } catch (error) {
     prodError(error.message);
+    return;
+  } finally {
+    prodAdding = false;
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    button.textContent = label;
   }
+  if (!project || !project.id) {
+    await loadProduction();
+    return prodError("The video was added, but the server did not return its project. Open it from the list below.");
+  }
+  $("#prod-source-input").value = "";
+  prodState.open.add(project.id);
+  notice(project.existing
+    ? "This video is already part of the campaign; opening its project."
+    : "Video added; campaign-aware discovery started.");
+  await openProjectById(project.id);
 }));
 $("#prod-link").addEventListener("click", safe(async () => {
   prodError("");

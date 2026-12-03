@@ -329,7 +329,10 @@ def test_story_mode_topic_guides_instead_of_filtering(tmp_path, monkeypatch):
     assert state["status"] == "review"
     assert "especially interested in: handling rejection" in judge.calls[0]
     segments = json.loads((path / "segments.json").read_text(encoding="utf-8"))
-    assert [s["hook"] for s in segments] == ["Unrelated chase"], "not excluded by the topic"
+    judged = [s for s in segments if not s.get("fallback")]
+    assert [s["hook"] for s in judged] == ["Unrelated chase"], "not excluded by the topic"
+    # the minimum-three policy adds marked suggestions; never in place of it
+    assert all(s["confidence"] == "low" for s in segments if s.get("fallback"))
     assert selection(path)["diagnostics"]["topic"] == "handling rejection"
 
 
@@ -347,7 +350,21 @@ def test_automatic_mode_keeps_strict_search(tmp_path, monkeypatch):
     assert calls and judge.calls == []
 
 
+def test_empty_story_discovery_shows_the_best_available_clips(tmp_path, monkeypatch):
+    path, _ = story_project(tmp_path, monkeypatch, lambda f: [], {"clip_mode": "story"})
+    projects.run_project(path, action="prepare")
+    picked = selection(path)
+    assert picked["diagnostics"]["status"] == "empty", "the judge's verdict stays honest"
+    assert picked["fallback"]["message"].startswith("No high-confidence moments found")
+    segments = json.loads((path / "segments.json").read_text(encoding="utf-8"))
+    assert len(segments) == 3 and all(s["fallback"] for s in segments)
+
+
 def test_empty_story_discovery_explains_itself_on_render(tmp_path, monkeypatch):
+    import minimum_clips
+    # nothing usable for the minimum-three policy either (e.g. silent footage)
+    monkeypatch.setattr(minimum_clips, "rule_pool", lambda *a, **k: [])
+    monkeypatch.setattr(minimum_clips, "window_pool", lambda *a, **k: [])
     path, _ = story_project(tmp_path, monkeypatch, lambda f: [], {"clip_mode": "story"})
     projects.run_project(path, action="prepare")
     assert selection(path)["diagnostics"]["status"] == "empty"
@@ -462,7 +479,7 @@ def test_a_partial_selection_is_finished_on_the_next_find_clips(tmp_path, monkey
     projects.run_project(path, action="prepare")
     assert selection(path)["diagnostics"]["status"] == "ok"
     assert [s["hook"] for s in json.loads((path / "segments.json").read_text(
-        encoding="utf-8"))] == ["Chase"]
+        encoding="utf-8")) if not s.get("fallback")] == ["Chase"]
     calls = len(judge.calls)
     projects.run_project(path, action="prepare")
     assert len(judge.calls) == calls, "a complete selection is cached as before"

@@ -2209,6 +2209,11 @@ class Handler(BaseHTTPRequestHandler):
             if problem:
                 raise campaigns.CampaignError(problem)
             existing = app.find_duplicate(source)
+            if existing is not None and (existing.get("campaign") or {}).get("id") == campaign_id:
+                # A retry of a request that already succeeded (the answer was
+                # lost, or a second click): the same project, never a second one.
+                path = projects.project_path(app.root, existing["id"])
+                return self.send_json({**projects.read_project(path), "existing": True})
             if existing is not None:
                 raise campaigns.CampaignError(
                     f"This video already has a project ({existing['id']}). Link that "

@@ -1122,6 +1122,11 @@ def _run_project(path, action, preview, pick, resume, progress):
                         visual_check.annotate(path, Path(data["video"]))
                     except Exception as exc:   # never lose a selection over it
                         print(f"Visual check skipped: {exc}", flush=True)
+                    # Minimum-three policy: below-threshold stories, then the
+                    # rule-scored candidates, as lower-confidence suggestions.
+                    import minimum_clips
+                    minimum_clips.ensure_story(path, max_clips=options["max_clips"],
+                                               min_len=min_len, max_len=max_len)
                     # A selection with unjudged parts (rate limit, network) is
                     # never final: the next Find clips judges the missing parts
                     # (judged parts come from story_cache.json at no cost).
@@ -1146,9 +1151,22 @@ def _run_project(path, action, preview, pick, resume, progress):
                         embed_model=options["embed_model"],
                         duration_mode=options["duration_mode"],
                         min_len=options["min_len"], max_len=options["max_len"],
-                        aspect=options["aspect"])
+                        aspect=options["aspect"], minimum=True)
                     state["cache"]["selection"] = selection_key
                     save_project(path, state)
+                elif action == "prepare":
+                    # A cached selection made before the minimum-three policy:
+                    # Find clips adds suggestions once if it has fewer than
+                    # three clips. Never on export (a pick refers to the user's
+                    # own list) and never after the policy was applied, so
+                    # clips the user deleted or edited stay as they are.
+                    import minimum_clips
+                    cached = read_json(selection_path) if selection_path.exists() else {}
+                    minimum_clips.ensure_story(
+                        path, max_clips=options["max_clips"],
+                        min_len=cached.get("min_len") or options["min_len"],
+                        max_len=(cached.get("max_len") or cached.get("max_duration")
+                                 or options["max_len"]))
 
             state["selection"] = read_json(selection_path)
             apply_text_policy(path, options)
@@ -1168,6 +1186,8 @@ def _run_project(path, action, preview, pick, resume, progress):
                 low = stats.get("score_min")
                 high = stats.get("score_max")
                 score = stats.get("min_score", options["min_score"] or 8.0)
+                # Why the minimum-three policy could not add suggestions either.
+                limitation = (stats.get("fallback") or {}).get("limitation") or ""
                 if stats.get("mode") == "story":
                     found = stats.get("candidates") or 0
                     diag = stats.get("diagnostics") or {}
@@ -1181,6 +1201,7 @@ def _run_project(path, action, preview, pick, resume, progress):
                     }.get(diag.get("status"), "")
                     if cause:
                         raise ValueError(f"Story mode has no clips to render. {cause} "
+                                         + (f"{limitation} " if limitation else "")
                                          + " ".join(stats.get("warnings") or [])[:400])
                     raise ValueError(
                         f"Story mode found {found} complete stor{'y' if found == 1 else 'ies'}"
@@ -1192,8 +1213,9 @@ def _run_project(path, action, preview, pick, resume, progress):
                 range_text = (f"Candidate scores {low:.1f}-{high:.1f}. "
                               if low is not None else "No candidates were found. ")
                 raise ValueError(f"{range_text}No clips reached {score:.1f}. "
-                                 f"Lower the minimum score or run this project with "
-                                 f"--action prepare to review the range.")
+                                 + (f"{limitation} " if limitation else "")
+                                 + "Lower the minimum score or run this project with "
+                                 "--action prepare to review the range.")
             # Assign stable IDs before subset selection so names do not shift.
             segments = [{**s, "id": f"{i:03}"} for i, s in enumerate(segments, 1)]
             segments = score_clips.pick_segments(segments, pick)

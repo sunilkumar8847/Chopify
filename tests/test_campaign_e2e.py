@@ -146,7 +146,16 @@ def test_complete_campaign_workflow_survives_a_restart(browser, tmp_path, monkey
         browser.wait("document.querySelector('#prod-source').textContent.startsWith('Approved')")
         browser.evaluate(f"document.querySelector('#prod-source-input').value = {json.dumps(str(video))}")
         click("#prod-add-video")
+        # the new project opens in Clip Studio (by the id the server returned);
+        # once discovery is done, back to the campaign's Production tab
+        browser.wait("!document.querySelector('#project-view').hidden && state.id", timeout=30)
+        added = browser.evaluate("state.id")
+        browser.wait("state.detail && state.detail.project.status === 'review'", timeout=120)
+        click("#open-campaigns")
+        browser.wait(f"campaignState.current && campaignState.current.id === '{cid}'")
+        click("#tab-production")
         browser.wait("document.querySelector('.prod-cand') !== null", timeout=120)
+        assert browser.evaluate("prodState.data.projects[0].id") == added
         assert "Clutch round win" in browser.evaluate("document.querySelector('.prod-cands').textContent")
         project_id = browser.evaluate("prodState.data.projects[0].id")
         assert "CAMPAIGN: E2E campaign" in judge.calls[0]

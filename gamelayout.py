@@ -1,7 +1,11 @@
 """Streamer / gameplay split screen for gaming clips (layout "stream").
 
-Output (vertical 1080x1920): the streamer's facecam in the top panel (35 % by
-default), the gameplay in the bottom panel (65 %). The positions never swap.
+Output (vertical 1080x1920): the streamer's facecam in the top panel (38 % by
+default), the gameplay in the bottom panel (62 %). The positions never swap.
+The two panels never share source pixels: the top shows the whole webcam
+region (fitted, on a dark background), the bottom a crop taken only from the
+part of the frame beside, above or below the webcam (gameplay_area), so the
+streamer cannot appear twice and nothing has to be painted over.
 
 Everything here is measured, never assumed:
 
@@ -22,14 +26,19 @@ Everything here is measured, never assumed:
   SORT idea without a Kalman filter). One primary subject is chosen: central,
   large, confident, and sticky - another track must be clearly better for a
   second to take over; a person entering a vehicle hands over to the vehicle.
-  A lost subject is predicted for up to a second, can be reacquired (same
-  track) for two seconds, and otherwise the panel widens to the whole frame.
-* Crop - a fixed zoom (full source height, the gameplay panel's aspect) that
-  moves horizontally: it leads the subject in its direction of travel, keeps
-  safe margins (the subject box never touches the crop edge), eases and is
-  speed limited, and snaps on scene cuts. When the subject is unknown, too
-  big for the crop, or the tracking is uncertain, that stretch uses the wide
-  (whole frame on blurred fill) view instead - never a tight guess.
+  A lost subject is predicted for up to a second and can be reacquired (same
+  track) for two seconds; after that the stretch is uncertain (see Crop).
+* Crop - a fixed zoom (the largest crop with the gameplay panel's aspect that
+  fits in the gameplay area) that moves horizontally inside that area: it
+  leads the subject in its direction of travel, keeps safe margins (the
+  subject box never touches the crop edge), eases and is speed limited, and
+  snaps on scene cuts. When the subject is unknown, too big for the crop, or
+  the tracking is uncertain, the plan marks that stretch "wide" (the tracking
+  status in the clip metadata says so) and the crop holds its previous
+  position - it never makes a tight guess and never switches to the whole
+  frame, which would bring the webcam into the gameplay panel. Only the
+  "wide" framing setting shows the whole gameplay area (fitted, on a blurred
+  copy of itself).
 
 Labels are the detector's classes ("car", "person"...). Nothing here claims a
 detection is "the player": the primary subject is described as the tracked
@@ -43,10 +52,10 @@ import os
 import subprocess
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2                 # 2: gameplay area, wider border snap (facecam cache)
 SAMPLE_FPS = 5
 DET_W = 640
-SPLIT_DEFAULT = 0.35
+SPLIT_DEFAULT = 0.38
 SPLIT_RANGE = (0.25, 0.5)
 FRAMING = ("track", "wide", "manual")
 
@@ -235,12 +244,16 @@ def _cluster_faces(times, faces):
                    for c in clusters), key=lambda c: -c[0])
 
 
-def snap_rectangle(gray_frames, region, search=0.06, strength=3.0):
+def snap_rectangle(gray_frames, region, search=0.06, strength=3.0, reach=0.15,
+                   reach_in=None):
     """Snap region edges to a webcam border visible in the median frame.
 
     A bordered webcam keeps its frame while the gameplay around it changes,
     so in the median of many frames its edges are strong straight lines.
-    Returns (region, snapped_edges)."""
+    Each edge is first searched within ``search`` of where it is; only when
+    no border is found there, further out (up to ``reach``: growing the region
+    never cuts the webcam) and, if ``reach_in`` is given (a region guessed from
+    the face alone), further in. Returns (region, snapped_edges)."""
     if not gray_frames:
         return region, []
     import numpy as np
@@ -258,18 +271,61 @@ def snap_rectangle(gray_frames, region, search=0.06, strength=3.0):
     snapped, edges = [x1, y1, x2, y2], []
     for k, (profile, value, size) in enumerate(((col_profile, x1, w), (row_profile, y1, h),
                                                 (col_profile, x2, w), (row_profile, y2, h))):
-        lo, hi = int(max(0, (value - search) * size)), int(min(size - 1, (value + search) * size))
-        if hi - lo < 3 or value <= 0.005 or value >= 0.995:
+        if value <= 0.005 or value >= 0.995:
             continue
-        window = profile[lo:hi + 1]
-        peak = int(np.argmax(window))
-        if window[peak] >= strength * max(1e-6, float(np.median(profile))):
-            snapped[k] = (lo + peak) / float(size)
-            edges.append("left top right bottom".split()[k])
+        floor = strength * max(1e-6, float(np.median(profile)))
+        outward = -1 if k < 2 else 1            # left/top grow down, right/bottom up
+        for inner, outer in ((search, search), (reach_in or search, reach)):
+            ends = (value - outward * inner, value + outward * outer)
+            lo = int(max(0, min(ends) * size))
+            hi = int(min(size - 1, max(ends) * size))
+            if hi - lo < 3:
+                continue
+            window = profile[lo:hi + 1]
+            peak = int(np.argmax(window))
+            if window[peak] >= floor:
+                snapped[k] = (lo + peak) / float(size)
+                edges.append("left top right bottom".split()[k])
+                break
     x1, y1, x2, y2 = snapped
     if x2 - x1 < 0.03 or y2 - y1 < 0.03:
         return region, []
     return (x1, y1, x2 - x1, y2 - y1), edges
+
+
+def region_around_face(face, person_boxes=(), gray=()):
+    """(region, method): the webcam around a webcam face (cx, cy, w, h) - the
+    median person box when there is one, else a box grown from the face -
+    anchored to near frame edges and snapped to a visible webcam border."""
+    cx, cy, fw, fh = face
+    face_box = (cx - fw / 2, cy - fh / 2, cx + fw / 2, cy + fh / 2)
+    if person_boxes:
+        x1 = _median([b[0] for b in person_boxes])
+        y1 = _median([b[1] for b in person_boxes])
+        x2 = _median([b[2] for b in person_boxes])
+        y2 = _median([b[3] for b in person_boxes])
+        method = "face + person box"
+    else:
+        x1, x2 = cx - 1.7 * fw, cx + 1.7 * fw
+        y1, y2 = cy - 1.5 * fh, cy + 2.6 * fh
+        method = "face"
+    # Always keep the whole face with headroom.
+    x1 = min(x1, face_box[0] - 0.5 * fw)
+    x2 = max(x2, face_box[2] + 0.5 * fw)
+    y1 = min(y1, face_box[1] - 0.6 * fh)
+    y2 = max(y2, face_box[3] + 0.3 * fh)
+    # A webcam near the frame edge is anchored to it.
+    x1 = 0.0 if x1 < CAM_EDGE_SNAP else x1
+    y1 = 0.0 if y1 < CAM_EDGE_SNAP else y1
+    x2 = 1.0 if x2 > 1 - CAM_EDGE_SNAP else x2
+    y2 = 1.0 if y2 > 1 - CAM_EDGE_SNAP else y2
+    region = clamp_region((x1, y1, x2 - x1, y2 - y1))
+    # A box grown from the face alone is a guess: its edges may also move in.
+    region, edges = snap_rectangle(list(gray), region,
+                                   reach_in=None if person_boxes else 0.15)
+    if edges:
+        method += " + border"
+    return clamp_region(region), method
 
 
 def find_facecam(samples, manual=None):
@@ -300,32 +356,9 @@ def find_facecam(samples, manual=None):
                       and o["box"][2] - o["box"][0] < 0.6]
             if people:
                 boxes.append(max(people, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])))
-        face_box = (cx - fw / 2, cy - fh / 2, cx + fw / 2, cy + fh / 2)
-        if len(boxes) >= max(3, 0.3 * len(members)):
-            x1 = _median([b[0] for b in boxes])
-            y1 = _median([b[1] for b in boxes])
-            x2 = _median([b[2] for b in boxes])
-            y2 = _median([b[3] for b in boxes])
-            method = "face + person box"
-        else:
-            x1, x2 = cx - 1.7 * fw, cx + 1.7 * fw
-            y1, y2 = cy - 1.5 * fh, cy + 2.6 * fh
-            method = "face"
-        # Always keep the whole face with headroom.
-        x1 = min(x1, face_box[0] - 0.5 * fw)
-        x2 = max(x2, face_box[2] + 0.5 * fw)
-        y1 = min(y1, face_box[1] - 0.6 * fh)
-        y2 = max(y2, face_box[3] + 0.3 * fh)
-        # A webcam near the frame edge is anchored to it.
-        x1 = 0.0 if x1 < CAM_EDGE_SNAP else x1
-        y1 = 0.0 if y1 < CAM_EDGE_SNAP else y1
-        x2 = 1.0 if x2 > 1 - CAM_EDGE_SNAP else x2
-        y2 = 1.0 if y2 > 1 - CAM_EDGE_SNAP else y2
-        region = clamp_region((x1, y1, x2 - x1, y2 - y1))
-        region, edges = snap_rectangle(samples.get("gray") or [], region)
-        if edges:
-            method += " + border"
-        region = clamp_region(region)
+        region, method = region_around_face(
+            (cx, cy, fw, fh), boxes if len(boxes) >= max(3, 0.3 * len(members)) else [],
+            samples.get("gray") or [])
         confidence = round(min(1.0, share / 0.7) * max(0.0, 1.0 - spread / CAM_CLUSTER), 3)
         return {"found": True, "region": region, "method": method, "confidence": confidence,
                 "share": round(share, 3), "face": tuple(round(v, 4) for v in (cx, cy, fw, fh)),
@@ -559,6 +592,88 @@ def track_subject(samples, cam_region=None):
     return out
 
 
+# --------------------------------------------------------------- panel geometry
+
+def _floor_even(v):
+    v = int(math.floor(v + 1e-9))
+    return max(0, v - v % 2)
+
+
+CAM_PAD = 0.01              # of the frame, added around the webcam region
+
+
+def facecam_box(region, W, H, pad=CAM_PAD):
+    """The webcam region in source pixels (x, y, w, h): even-aligned, inside
+    the frame, grown outwards (never shrunk) by ``pad`` so no webcam pixel is
+    left out (a detected border is only accurate to a few pixels); an edge
+    within 2 % of the frame border reaches it."""
+    x, y, w, h = region
+    x1, y1 = math.floor((x - pad) * W + 1e-9), math.floor((y - pad) * H + 1e-9)
+    x2 = math.ceil((x + w + pad) * W - 1e-9)
+    y2 = math.ceil((y + h + pad) * H - 1e-9)
+    x1 = 0 if x1 <= 0.02 * W else x1 - x1 % 2
+    y1 = 0 if y1 <= 0.02 * H else y1 - y1 % 2
+    x2 = W if x2 >= 0.98 * W else min(W, x2 + x2 % 2)
+    y2 = H if y2 >= 0.98 * H else min(H, y2 + y2 % 2)
+    return int(x1), int(y1), int(max(2, x2 - x1)), int(max(2, y2 - y1))
+
+
+def active_rows(H, bars=(0.0, 0.0)):
+    """(first row, height) of the picture between letterbox bars."""
+    top, bottom = bars or (0.0, 0.0)
+    if not top and not bottom:
+        return 0, H
+    top_px = _even(top * H) if top else 0
+    return top_px, _even(H - top_px - bottom * H)
+
+
+def gameplay_area(region, W, H, panel_w, panel_h, bars=(0.0, 0.0)):
+    """Where the gameplay panel may take its picture from.
+
+    {"box": (x, y, w, h)} is the largest strip of the picture beside, above or
+    below the webcam (no webcam pixel, no letterbox bar), and {"crop": (w, h)}
+    the largest crop with the panel's aspect that fits in it - all in source
+    pixels. The strip that allows the biggest crop wins (the least zoom); a
+    side strip keeps the full picture height. Without a webcam it is the
+    whole picture."""
+    y0, ah = active_rows(H, bars)
+    y1 = y0 + ah
+    if region:
+        cx, cy, cw, ch = facecam_box(region, W, H)
+        top_end, bottom_start = min(max(cy, y0), y1), min(max(cy + ch, y0), y1)
+        candidates = [(0, y0, cx, ah),                                   # left of it
+                      (cx + cw, y0, W - cx - cw, ah),                    # right of it
+                      (0, y0, W, top_end - y0),                          # above it
+                      (0, bottom_start, W, y1 - bottom_start)]           # below it
+    else:
+        candidates = [(0, y0, W, ah)]
+    aspect = panel_w / float(panel_h)
+    best = None
+    for x, y, w, h in candidates:
+        if w < 16 or h < 16:
+            continue
+        gh = _floor_even(min(h, w / aspect))
+        gw = _floor_even(gh * aspect)
+        if gw > w:
+            gw = _floor_even(w)
+            gh = _floor_even(gw / aspect)
+        if gw < 2 or gh < 2:
+            continue
+        if best is None or gw * gh > best["crop"][0] * best["crop"][1]:
+            best = {"box": (int(x), int(y), int(w), int(h)), "crop": (gw, gh)}
+    if best is None:            # a webcam covering everything: use the picture
+        gh = _floor_even(min(ah, W / aspect))
+        best = {"box": (0, y0, W, ah), "crop": (_floor_even(gh * aspect), gh)}
+    return best
+
+
+def area_bounds(area, W):
+    """Normalized (lowest, highest) crop centre inside the gameplay area."""
+    x, _, w, _ = area["box"]
+    gw = area["crop"][0]
+    return (x + gw / 2.0) / W, (x + w - gw / 2.0) / W
+
+
 # --------------------------------------------------------------- crop path
 
 def crop_width(W, H, panel_w, panel_h, bars=(0.0, 0.0)):
@@ -567,11 +682,13 @@ def crop_width(W, H, panel_w, panel_h, bars=(0.0, 0.0)):
     return min(1.0, usable * panel_w / float(panel_h) / float(W))
 
 
-def plan_path(frames, crop_w, cuts=None):
-    """(path [(t, centre)], kinds ["track"|"wide"] per frame)."""
+def plan_path(frames, crop_w, cuts=None, bounds=None):
+    """(path [(t, centre)], kinds ["track"|"wide"] per frame). ``bounds``
+    limits the crop centre (normalized; default: the whole frame)."""
     half = crop_w / 2.0
     margin = SAFE_MARGIN * crop_w
-    lo_c, hi_c = half, 1.0 - half
+    lo_c, hi_c = bounds or (half, 1.0 - half)
+    home = (lo_c + hi_c) / 2.0
     path, kinds = [], []
     camera = None
     moving = False
@@ -585,12 +702,13 @@ def plan_path(frames, crop_w, cuts=None):
             camera = None
         if box is None or f["state"] not in ("observed", "predicted"):
             kinds.append("unknown")
-            path.append((f["t"], camera if camera is not None else 0.5))
+            path.append((f["t"], camera if camera is not None else home))
             continue
         x1, x2 = box[0], box[2]
         if x2 - x1 > crop_w * 0.98:
             kinds.append("big")             # bigger than the crop: show everything
-            path.append((f["t"], camera if camera is not None else (x1 + x2) / 2))
+            path.append((f["t"], camera if camera is not None else
+                         min(max((x1 + x2) / 2, lo_c), hi_c)))
             continue
         # The margin is soft: a subject almost as wide as the crop still fits.
         margin = min(SAFE_MARGIN * crop_w, max(0.0, (crop_w - (x2 - x1)) / 2))
@@ -652,9 +770,10 @@ def segments_from(times, kinds, duration, step):
     return [(round(a, 3), round(b, 3), k) for a, b, k in out]
 
 
-def smooth_centres(path, kinds, frames, crop_w, window=5):
+def smooth_centres(path, kinds, frames, crop_w, window=5, bounds=None):
     """Moving average inside tracked runs, re-clamped to the safety bounds."""
     half, margin = crop_w / 2.0, SAFE_MARGIN * crop_w
+    lo_c, hi_c = bounds or (half, 1.0 - half)
     out = list(path)
     for i, (t, c) in enumerate(path):
         if kinds[i] != "track":
@@ -667,7 +786,7 @@ def smooth_centres(path, kinds, frames, crop_w, window=5):
         if box:
             soft = min(margin, max(0.0, (crop_w - (box[2] - box[0])) / 2))
             c = min(max(c, box[2] - half + soft), box[0] + half - soft)
-        out[i] = (t, min(max(c, half), 1.0 - half))
+        out[i] = (t, min(max(c, lo_c), hi_c))
     return out
 
 
@@ -682,8 +801,12 @@ def plan(samples, duration, W, H, panel_w, panel_h, framing="track", facecam=Non
     bars = framing_mod.letterbox(samples.get("bars") or [], None,
                                  framing_mod.LETTERBOX_CROP_SHARE) \
         if samples.get("bars") else (0.0, 0.0)
-    crop_w = crop_width(W, H, panel_w, panel_h, bars)
+    area = gameplay_area(cam.get("region") if cam.get("found") else None,
+                         W, H, panel_w, panel_h, bars)
+    crop_w = area["crop"][0] / float(W)
+    bounds = area_bounds(area, W)
     result = {"version": VERSION, "layout": "stream", "facecam": cam,
+              "gameplay_area": area,
               "camera_shots": [(a, b) for a, b, _ in shots],
               "facecam_hidden": (hidden_facecam(samples, cam, [(a, b) for a, b, _ in shots])
                                  if cam.get("found") and cam.get("method") != "manual"
@@ -698,8 +821,8 @@ def plan(samples, duration, W, H, panel_w, panel_h, framing="track", facecam=Non
         result["status"]["tracking"] = "wide (chosen)" if framing == "wide" else "no frames"
         return result
     if framing == "manual":
-        x = 0.5 if manual_x is None else float(manual_x)
-        x = min(max(x, crop_w / 2), 1 - crop_w / 2)
+        x = sum(bounds) / 2.0 if manual_x is None else float(manual_x)
+        x = min(max(x, bounds[0]), bounds[1])
         result["path"] = [(0.0, x)]
         result["segments"] = [(0.0, float(duration), "track")]
         result["status"]["tracking"] = "manual position"
@@ -709,8 +832,8 @@ def plan(samples, duration, W, H, panel_w, panel_h, framing="track", facecam=Non
         result["status"]["tracking"] = "off: no object detector available"
         return result
     frames = track_subject(samples, cam.get("region") if cam.get("found") else None)
-    path, kinds = plan_path(frames, crop_w, samples.get("cuts"))
-    path = smooth_centres(path, kinds, frames, crop_w)
+    path, kinds = plan_path(frames, crop_w, samples.get("cuts"), bounds)
+    path = smooth_centres(path, kinds, frames, crop_w, bounds=bounds)
     segments = segments_from(times, kinds, duration, step)
     tracked = [(a, b) for a, b, k in segments if k == "track"]
     if tracked:
@@ -741,9 +864,12 @@ def plan(samples, duration, W, H, panel_w, panel_h, framing="track", facecam=Non
 
 
 def analyze_clip(source, start, duration, framing="track", facecam_manual=None,
-                 manual_x=None, panel=(1080, 1248), project_facecam=None, size=None):
+                 manual_x=None, panel=(1080, 1190), project_facecam=None, size=None,
+                 fallback_face=None):
     """Sample a clip and plan its layout. Never raises for missing models:
-    the plan says what was (not) available."""
+    the plan says what was (not) available. ``fallback_face`` (cx, cy, w, h)
+    is a webcam face found elsewhere (framing.py) used when no webcam is
+    found here."""
     import vision
     W, H = size or probe_size(source)
     detector = vision.load_detector() if framing == "track" else None
@@ -752,6 +878,11 @@ def analyze_clip(source, start, duration, framing="track", facecam_manual=None,
     if not cam.get("found") and project_facecam and project_facecam.get("found"):
         cam = {**project_facecam, "method": project_facecam.get("method", "") +
                " (from the whole video)"}
+    if not cam.get("found") and fallback_face:
+        region, method = region_around_face(tuple(fallback_face)[:4], (),
+                                            samples.get("gray") or [])
+        cam = {"found": True, "region": region, "method": method + " (framing facecam)",
+               "confidence": None, "share": None, "face": tuple(fallback_face)[:4]}
     result = plan(samples, duration, W, H, panel[0], panel[1], framing, cam, manual_x)
     result["samples"] = len(samples["times"])
     result["detector"] = samples.get("detector")

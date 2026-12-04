@@ -333,7 +333,7 @@ def test_stream_layout_options_validate():
                 {"aspect": "9:16", "gameplay_x": 2}):
         with pytest.raises(ValueError):
             projects.validate_options(bad)
-    assert projects.DEFAULT_OPTIONS["split_ratio"] == 0.35
+    assert projects.DEFAULT_OPTIONS["split_ratio"] == 0.38
 
 
 def test_unused_name_never_overwrites(tmp_path):
@@ -396,21 +396,25 @@ def test_bordered_webcam_rectangle_is_snapped_in_real_frames(tmp_path):
 
 @needs_ffmpeg
 def test_vehicle_is_followed_with_safe_margins_and_smooth_moves(tmp_path):
+    # The car drives through the gameplay right of the webcam: the crop may
+    # never take in the webcam's columns (no streamer inside the gameplay).
     video = make_video(tmp_path / "drive.mp4", seconds=8,
-                       car=lambda t: (0.15 + 0.09 * t, 0.45 + 0.03 * math.sin(t)))
+                       car=lambda t: (0.32 + 0.06 * t, 0.45 + 0.03 * math.sin(t)))
     samples, plan = analyse(video, 8, manual_cam=(0.0, 0.62, 0.25, 0.38))
     assert plan["subject"]["classes"].get("car", 0) > 0.9
     assert plan["status"]["tracking"] == "tracked"
     half = plan["crop_w"] / 2
     centres = [c for _, c in plan["path"]]
+    cam_right = 0.25
     for t, c in plan["path"]:
-        x = 0.15 + 0.09 * t
+        x = 0.32 + 0.06 * t
         if kind_at(plan, t) == "track":
             assert c - half <= x - 0.05 and x + 0.05 <= c + half, f"car leaves the crop at {t}"
         assert half - 1e-4 <= c <= 1 - half + 1e-4
+        assert c - half >= cam_right, f"the crop takes in the webcam at {t}"
     steps = [abs(b - a) for a, b in zip(centres, centres[1:])]
     assert max(steps) < 0.06, "no jumps"
-    assert centres[-1] - centres[0] > 0.3, "the crop really follows the car"
+    assert centres[-1] - centres[0] > 0.2, "the crop really follows the car"
 
 
 @needs_ffmpeg
@@ -432,7 +436,7 @@ def test_subject_leaving_uses_the_wide_view_and_is_reacquired(tmp_path):
 
 @needs_ffmpeg
 def test_same_subject_is_reacquired_after_a_short_loss(tmp_path):
-    car = (lambda t: None if 3.0 <= t < 4.2 else (0.3 + 0.05 * t, 0.5))
+    car = (lambda t: None if 3.0 <= t < 4.2 else (0.33 + 0.05 * t, 0.5))
     video = make_video(tmp_path / "blink.mp4", seconds=7, car=car)
     samples, plan = analyse(video, 7, manual_cam=(0.0, 0.62, 0.25, 0.38))
     frames = gamelayout.track_subject(samples, (0.0, 0.62, 0.25, 0.38))

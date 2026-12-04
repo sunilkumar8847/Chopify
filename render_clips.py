@@ -925,118 +925,64 @@ def _track_graph(src_label, out_label, cmd_name, cw, ch, x, y0, tw, th):
             f"scale={tw}:{th}{out_label}")
 
 
-def _facecam_graph(src_label, out_label, W, H, tw, th, cam):
-    """Webcam on top (about a third), gameplay below."""
-    top_h = _even(th * 0.36)
-    bottom_h = th - top_h
-    x, y, fw, fh = cam
-    region_w = min(W, fw * W * 4.0)
-    region_h = min(H, region_w * top_h / float(tw))
-    region_w = region_h * tw / float(top_h)
-    rx = max(0, min(W - region_w, x * W - region_w / 2))
-    ry = max(0, min(H - region_h, y * H - region_h / 2))
-    gw, gh, gx, gy = crop_for(W, H, tw, bottom_h)
-    return (f"{src_label}split=2[camsrc][gamesrc];"
-            f"[camsrc]crop={_even(region_w)}:{_even(region_h)}:{int(rx)}:{int(ry)},"
-            f"scale={tw}:{top_h}[camtop];"
-            f"[gamesrc]crop={gw}:{gh}:{gx}:{gy},scale={tw}:{bottom_h}[gamebottom];"
-            f"[camtop][gamebottom]vstack=inputs=2{out_label}")
+STREAM_BG = "0x0b0d12"      # leftover space around the webcam (dark, not black)
+STREAM_BG_YUV = "y=18:u=129:v=126"
 
 
-def _even_px(value):
-    value = int(math.floor(value))
-    return max(2, value - value % 2)
+def _contain(sw, sh, tw, th):
+    """Filters fitting an sw x sh picture inside tw x th: aspect kept, nothing
+    cut off, the rest dark."""
+    s = min(tw / float(sw), th / float(sh))
+    fw, fh = min(tw, _even(sw * s)), min(th, _even(sh * s))
+    px, py = (tw - fw) // 4 * 2, (th - fh) // 4 * 2
+    return f"scale={fw}:{fh},setsar=1,pad={tw}:{th}:{px}:{py}:color={STREAM_BG}"
 
 
 def _stream_graph(W, H, tw, th, top_h, lay, cmd_name):
     """Streamer on top, gameplay below ([base]); see gamelayout.py.
 
-    Top: the facecam region scaled to fit (aspect kept, nothing cropped off)
-    over a blurred copy of itself. During full-screen camera shots the top
-    shows the camera face instead and the gameplay panel a dim blur, so the
-    streamer never appears twice. Bottom: the gameplay with the facecam area
-    covered by a mirrored, blurred patch of the gameplay next to it, then
-    either the subject-tracking crop or the whole frame on a blurred fill,
-    switched per segment."""
+    The two panels never share source pixels. Top: the whole webcam region
+    (gamelayout.facecam_box), scaled to fit - aspect kept, nothing cropped
+    off, no zoom into the face - on a dark background. Bottom: a crop with
+    the panel's aspect taken only from the gameplay area (the part of the
+    frame beside, above or below the webcam: gamelayout.gameplay_area),
+    following the tracked subject inside that area; the "wide" framing shows
+    the whole gameplay area fitted over a blurred copy of itself. So no
+    webcam pixel can reach the gameplay panel and nothing is painted over.
+    During full-screen camera shots (no gameplay in the source) the top shows
+    the whole camera frame and the bottom stays dark, so the streamer still
+    appears once. Every crop is in source pixels and inside the source."""
+    import gamelayout
     bottom_h = th - top_h
-    x, y, w, h = lay["facecam"]["region"]
-    rx, ry = _even_px(x * W) if x > 0 else 0, _even_px(y * H) if y > 0 else 0
-    rw, rh = _even_px(min(W - rx, w * W)), _even_px(min(H - ry, h * H))
-    if rx + rw >= W - 0.02 * W:        # within 2 % of the border: reach it
-        rw = W - rx
-    if ry + rh >= H - 0.02 * H:
-        rh = H - ry
-    scale = min(tw / float(rw), top_h / float(rh))
-    fw, fh = min(tw, _even(rw * scale)), min(top_h, _even(rh * scale))
+    region = lay["facecam"]["region"]
+    rx, ry, rw, rh = gamelayout.facecam_box(region, W, H)
+    bars = lay.get("bars") or (0.0, 0.0)
+    area = lay.get("gameplay_area") or gamelayout.gameplay_area(region, W, H, tw, bottom_h, bars)
+    ax, ay, aw, ah = area["box"]
+    gw, gh = area["crop"]
     bw, bh = _even(tw / 8), _even(top_h / 8)
     shots = lay.get("camera_shots") or []
-    segments = lay.get("segments") or [(0, 1, "wide")]
-    kinds = {k for _, _, k in segments}
     outputs = ["camsrc", "gamesrc"] + (["shotsrc", "shotbg"] if shots else [])
     graph = [f"[0:v]split={len(outputs)}" + "".join(f"[{o}]" for o in outputs)]
-    graph.append(f"[camsrc]crop={rw}:{rh}:{rx}:{ry},split=2[camb][camf]")
-    graph.append(f"[camb]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-                 f"gblur=sigma=4,scale={tw}:{top_h},eq=brightness=-0.12[camblur]")
-    graph.append(f"[camf]scale={fw}:{fh}[camfront]")
-    graph.append(f"[camblur][camfront]overlay=({tw}-w)/2:({top_h}-h)/2[camtop]")
-    # Cover the webcam in the gameplay with a mirrored blur of the gameplay
-    # next to it. The patch is grown by a feather band on the sides inside
-    # the picture: fully opaque over the whole webcam, fading out beyond it,
-    # so neither the streamer nor a hard rectangle shows.
-    m = _even(min(rw, rh) * 0.2)
-    mx = max(0, rx - m) if rx > 0 else 0
-    my = max(0, ry - m) if ry > 0 else 0
-    mx2 = min(W, rx + rw + m) if rx + rw < W else W
-    my2 = min(H, ry + rh + m) if ry + rh < H else H
-    mw, mh = _even_px(mx2 - mx), _even_px(my2 - my)
-    above = my + mh / 2.0 > H / 2.0
-    if above:
-        ph = max(2, min(mh, my))
-        py = my - ph
+    graph.append(f"[camsrc]crop={rw}:{rh}:{rx}:{ry},{_contain(rw, rh, tw, top_h)}[camtop]")
+    if lay.get("framing") == "wide":
+        graph.append(f"[gamesrc]crop={aw}:{ah}:{ax}:{ay}[garea]")
+        graph.append(_fit_graph("[garea]", "[game]", aw, ah, tw, bottom_h, 0.5))
     else:
-        ph = max(2, min(mh, H - (my + mh)))
-        py = my + mh
-    ph = _even_px(ph)
-    graph.append("[gamesrc]split=2[gbase][gpatch]")
-    graph.append(f"[gpatch]crop={mw}:{ph}:{mx}:{max(0, min(H - ph, py))},vflip,"
-                 f"scale={_even(mw / 8)}:{_even(mh / 8)},gblur=sigma=3,scale={mw}:{mh},"
-                 f"format=yuva420p[patchc]")
-    strips = []
-    if mx > 0:
-        strips.append(f"drawbox=x=0:y=0:w={m // 2}:h={mh}:color=black:t=fill")
-    if mx + mw < W:
-        strips.append(f"drawbox=x={mw - m // 2}:y=0:w={m // 2}:h={mh}:color=black:t=fill")
-    if my > 0:
-        strips.append(f"drawbox=x=0:y=0:w={mw}:h={m // 2}:color=black:t=fill")
-    if my + mh < H:
-        strips.append(f"drawbox=x=0:y={mh - m // 2}:w={mw}:h={m // 2}:color=black:t=fill")
-    mask = f"color=c=white:s={mw}x{mh}:r=60,format=gray" + "".join("," + x for x in strips)
-    if strips:
-        mask += f",gblur=sigma={max(2, m // 5)}"
-    graph.append(mask + "[patchmask]")
-    graph.append("[patchc][patchmask]alphamerge[patch]")
-    graph.append(f"[gbase][patch]overlay={mx}:{my}:shortest=1[masked]")
-    bars = lay.get("bars") or (0.0, 0.0)
-    top_px, active_h = active_area(H, bars)
-    cw = min(W, _even(active_h * tw / float(bottom_h)))
-    if kinds == {"wide"}:
-        graph.append(_fit_graph("[masked]", "[game]", W, H, tw, bottom_h, 0.5, bars))
-    else:
-        import framing
-        lines = framing.sendcmd_lines(lay.get("path") or [(0.0, 0.5)], cw, W)
-        first = int(lines[0].split()[-1].rstrip(";")) if lines else (W - cw) // 2
-        track = (f"sendcmd=f={cmd_name},crop@track={cw}:{active_h}:{first}:{top_px},"
-                 f"scale={tw}:{bottom_h}")
-        if kinds == {"track"}:
-            graph.append(f"[masked]{track}[game]")
-        else:
-            windows = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b, k in segments
-                               if k == "track")
-            graph.append("[masked]split=2[gtrk][gwid]")
-            graph.append(f"[gtrk]{track}[gtracked]")
-            graph.append(_fit_graph("[gwid]", "[gwide]", W, H, tw, bottom_h, 0.5, bars))
-            graph.append(f"[gwide][gtracked]overlay=0:0:enable='{windows}'[game]")
-        lay["_sendcmd"] = lines
+        gy = ay + (ah - gh) // 4 * 2
+        lo, hi = ax, ax + aw - gw
+        path = lay.get("path") or []
+        if path:
+            import framing
+            lines = framing.sendcmd_lines(path, gw, W, x_range=(lo, hi))
+            first = int(lines[0].split()[-1].rstrip(";"))
+            lay["_sendcmd"] = lines
+            graph.append(f"[gamesrc]sendcmd=f={cmd_name},crop@track={gw}:{gh}:{first}:{gy},"
+                         f"scale={tw}:{bottom_h},setsar=1[game]")
+        else:                   # no subject to follow: the middle of the area
+            x = lo + (hi - lo) // 4 * 2
+            graph.append(f"[gamesrc]crop={gw}:{gh}:{x}:{gy},scale={tw}:{bottom_h},"
+                         f"setsar=1[game]")
     hidden = lay.get("facecam_hidden") or []
     if hidden:
         # The source shows no webcam here: a dim blur instead of a wrong picture.
@@ -1049,16 +995,10 @@ def _stream_graph(W, H, tw, th, top_h, lay, cmd_name):
     else:
         top, bottom = "[camtop]", "[game]"
     if shots:
-        cx, cy, fw_, fh_ = lay.get("camera_shot_face") or (0.5, 0.5, 0.3, 0.5)
-        sh = min(H, _even(fh_ * H * 1.9))
-        sw = min(W, _even(sh * tw / float(top_h)))
-        sh = min(sh, _even(sw * top_h / float(tw)))
-        sx = max(0, min(W - sw, _even(cx * W - sw / 2)))
-        sy = max(0, min(H - sh, _even(cy * H - sh / 2)))
         enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in shots)
-        graph.append(f"[shotsrc]crop={sw}:{sh}:{sx}:{sy},scale={tw}:{top_h}[shottop]")
-        graph.append(f"[shotbg]scale={_even(tw / 8)}:{_even(bottom_h / 8)},gblur=sigma=6,"
-                     f"scale={tw}:{bottom_h},eq=brightness=-0.25:saturation=0.6[shotbottom]")
+        graph.append(f"[shotsrc]{_contain(W, H, tw, top_h)}[shottop]")
+        graph.append(f"[shotbg]scale={_even(tw / 8)}:{_even(bottom_h / 8)},lutyuv={STREAM_BG_YUV},"
+                     f"scale={tw}:{bottom_h},setsar=1[shotbottom]")
         graph.append(f"{top}[shottop]overlay=0:0:enable='{enable}'[topfinal]")
         graph.append(f"[game][shotbottom]overlay=0:0:enable='{enable}'[gamefinal]")
         top, bottom = "[topfinal]", "[gamefinal]"
@@ -1215,6 +1155,22 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
                                        legacy_model=Path(workdir).parent / "yunet.onnx")
             plan = framing.plan(analysis, dur, cw / float(W), framing_mode)
     mode = plan["mode"]
+    if mode == "facecam":
+        # A webcam over gameplay (auto framing): the same two separate panels
+        # as the stream layout - the whole webcam on top, gameplay taken only
+        # from beside/above/below it below - so the webcam is never cropped
+        # and never shows up again inside the gameplay.
+        import gamelayout
+        top_h = _even(th * gamelayout.SPLIT_DEFAULT)
+        stream_lay = gamelayout.analyze_clip(render_src, local_start, dur, framing="track",
+                                             panel=(tw, th - top_h), size=(W, H),
+                                             fallback_face=plan.get("facecam"))
+        plan.setdefault("stats", {}).update({
+            "split": [round(top_h / float(th), 3), round(1 - top_h / float(th), 3)],
+            "facecam_region": stream_lay["facecam"].get("region"),
+            "facecam_method": stream_lay["facecam"].get("method"),
+            "gameplay_area": stream_lay.get("gameplay_area"),
+            "tracking": stream_lay.get("status", {}).get("tracking")})
     bars = (plan.get("bars") or {})
     if mode in ("track", "mixed") and any(bars.get("crop") or ()):
         # crop inside the picture, not the letterbox bars around it
@@ -1240,12 +1196,13 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
                           margin_v, font_size, logo_area)
 
     # ---- picture graph -> [base]
-    if mode == "stream":
+    if mode in ("stream", "facecam"):
         graph = _stream_graph(W, H, tw, th, top_h, stream_lay, cmd_name)
         if stream_lay.get("_sendcmd"):
             (out_dir / cmd_name).write_text("\n".join(stream_lay.pop("_sendcmd")) + "\n",
                                             encoding="utf-8")
-        label = "streamer on top, gameplay below"
+        label = ("streamer on top, gameplay below" if mode == "stream"
+                 else "facecam on top, gameplay below")
     elif mode == "split":
         # Keep every YUV420 panel even-sized. Older libass/ffmpeg builds can
         # crash on odd-height intermediate frames (854px drafts / 2 = 427).
@@ -1280,9 +1237,6 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         graph = _fit_graph("[0:v]", "[base]", W, H, tw, th,
                            FIT_BAND_CENTER.get(aspect, 0.5), bars.get("fit"))
         label = "full frame on blurred fill"
-    elif mode == "facecam":
-        graph = _facecam_graph("[0:v]", "[base]", W, H, tw, th, plan["facecam"])
-        label = "facecam on top, gameplay below"
     else:  # "full" (same shape) or "center"
         graph = f"[0:v]crop={cw}:{ch}:{x0}:{y0},scale={tw}:{th}[base]"
         label = "full-frame" if mode == "full" else "centre crop"

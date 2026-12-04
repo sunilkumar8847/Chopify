@@ -53,7 +53,7 @@ DEFAULT_OPTIONS = {"aspect": "16:9", "style": "default", "tighten": False,
                    # {x, y, w, h} (0-1 of the source) or None = detect.
                    # gameplay_framing: track (follow the subject), wide
                    # (whole frame) or manual (fixed crop at gameplay_x).
-                   "split_ratio": 0.35, "facecam": None,
+                   "split_ratio": 0.38, "facecam": None,
                    "gameplay_framing": "track", "gameplay_x": None,
                    # Phase 4: how vertical/square output is framed.
                    "framing": "auto",

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Gaming Shorts: the streamer and the gameplay never overlap
+- Auto-framed gaming clips with a webcam (framing mode "facecam") cut a box
+  around the face (4x the face width, forced to the top panel's shape), so the
+  webcam was zoomed in and its edges were cut off, and the gameplay below was
+  a centred crop that still contained part of the webcam - a slice of the
+  streamer showed again at the side of the gameplay. These clips now use the
+  same compositor as the streamer layout.
+- Streamer layout compositor (`render_clips._stream_graph`): the top panel
+  shows the whole detected webcam region, fitted (aspect kept, nothing
+  cropped, no zoom into the face) on a dark background - no blurred copy of
+  the streamer behind it. The gameplay panel is filled by a crop taken only
+  from the part of the frame beside, above or below the webcam
+  (`gamelayout.gameplay_area`), so no webcam pixel reaches it and nothing is
+  painted over (the mirrored-blur patch is gone); subject tracking moves the
+  crop only inside that area. Uncertain tracking stretches hold the crop
+  instead of switching to the whole frame. Full-screen camera shots show the
+  whole camera frame on top and a dark gameplay panel.
+- Default split 38 % streamer / 62 % gameplay (1080x730 + 1080x1190); the
+  existing "Facecam share of height" setting still changes it.
+- Webcam detection: a border is also searched further out (and, for a box
+  guessed from the face alone, further in) when none is found near the guess,
+  and the webcam box gets a 1 % safety margin, so a moving streamer or a
+  face-only guess no longer cuts the webcam.
+
 ### Shorts play whole in Studio; Campaigns guide Profile -> Requirements -> Production
 - Studio player: a 9:16 clip was shown zoomed in - the video element took its
   height from its width (`height: 100%` did not resolve in the 16:9 stage), so

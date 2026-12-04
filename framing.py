@@ -422,10 +422,13 @@ def plan(analysis, duration, crop_w, requested="auto"):
     return result
 
 
-def sendcmd_lines(path, crop_w_px, source_w, target="crop@track", rate=30.0):
-    """ffmpeg sendcmd script moving the crop smoothly (interpolated at 30 Hz)."""
+def sendcmd_lines(path, crop_w_px, source_w, target="crop@track", rate=30.0, x_range=None):
+    """ffmpeg sendcmd script moving the crop smoothly (interpolated at 30 Hz).
+    ``x_range`` (lowest, highest left edge in px) keeps the crop inside a part
+    of the frame; default the whole width."""
+    lo, hi = x_range or (0, source_w - crop_w_px)
     if not path:
-        return [f"0.00 {target} x 0;"]
+        return [f"0.00 {target} x {lo};"]
     lines, last = [], None
     end = path[-1][0]
     step = 1.0 / rate
@@ -440,7 +443,7 @@ def sendcmd_lines(path, crop_w_px, source_w, target="crop@track", rate=30.0):
         else:
             centre = path[k][1]
         x = int(round(centre * source_w - crop_w_px / 2.0))
-        x = max(0, min(source_w - crop_w_px, x))
+        x = max(lo, min(hi, x))
         if last is None or abs(x - last) >= 2:
             lines.append(f"{t:.3f} {target} x {x};")
             last = x

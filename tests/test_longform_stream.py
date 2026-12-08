@@ -531,13 +531,14 @@ def test_stream_render_layout_sync_and_integrity(tmp_path, color_detector, monke
     meta = json.loads(out.with_suffix(".meta.json").read_text(encoding="utf-8"))
     info = meta["render"]["stream"]
     assert info["applied"] and info["facecam"]["method"] == "manual"
-    assert info["panels"] == {"top": [1080, 672], "bottom": [1080, 1248]}
+    # the split is fixed at 38/62: a different value asked for is ignored
+    assert info["panels"] == {"top": [1080, 730], "bottom": [1080, 1190]}
     check = meta["render"]["verified"]
     assert check["ok"] and check["decoded"] and (check["width"], check["height"]) == (1080, 1920)
     assert abs(check["duration"] - 6.0) < 0.2
     for t in (0.5, 2.0, 5.0):
         img = _frame(out, t)
-        top, bottom = img[:672], img[672:]
+        top, bottom = img[:730], img[730:]
         assert _green(top).mean() > 0.2, "facecam fills the top panel"
         assert _green(bottom).mean() < 0.002, "facecam is not duplicated in the gameplay"
         ys, xs = np.nonzero(_red(bottom))
@@ -549,7 +550,7 @@ def test_stream_render_layout_sync_and_integrity(tmp_path, color_detector, monke
     audio = np.abs(np.frombuffer(pcm, np.int16).astype(int))
     beep_at = int(np.argmax(audio > 3000)) / 48000.0
     lum = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-vf",
-                          "crop=1080:1248:0:672,scale=32:32,format=gray", "-f", "rawvideo", "-"],
+                          "crop=1080:1190:0:730,scale=32:32,format=gray", "-f", "rawvideo", "-"],
                          capture_output=True, check=True).stdout
     frames = np.frombuffer(lum, np.uint8).reshape(-1, 32 * 32).mean(axis=1)
     rate = len(frames) / check["duration"]
@@ -566,18 +567,16 @@ def test_stream_render_layout_sync_and_integrity(tmp_path, color_detector, monke
 
 
 @needs_ffmpeg
-def test_stream_render_without_a_facecam_falls_back_and_says_why(tmp_path, color_detector,
-                                                                  monkeypatch):
+def test_stream_render_without_a_facecam_stops_and_says_why(tmp_path, color_detector,
+                                                             monkeypatch):
     monkeypatch.setenv("CHOPIFY_ENCODER", "x264")
     src = make_video(tmp_path / "nocam.mp4", seconds=4, cam=False, car=lambda t: (0.5, 0.5))
-    out = render_clips.render({"id": "t2", "start": 0.5, "end": 3.5, "hook": "no cam"},
-                              [], src, 640, 360, tmp_path, "9:16", out_dir=tmp_path,
-                              layout="stream", stream={})
-    meta = json.loads(out.with_suffix(".meta.json").read_text(encoding="utf-8"))
-    assert meta["render"]["stream"]["applied"] is False
-    assert "Mark the facecam region" in meta["render"]["stream"]["reason"]
-    assert meta["render"]["framing"]["mode"] != "stream"
-    assert meta["render"]["verified"]["ok"]
+    # never the full frame instead (the webcam would float over the gameplay)
+    with pytest.raises(render_clips.LayoutError, match="Mark the facecam region"):
+        render_clips.render({"id": "t2", "start": 0.5, "end": 3.5, "hook": "no cam"},
+                            [], src, 640, 360, tmp_path, "9:16", out_dir=tmp_path,
+                            layout="stream", stream={})
+    assert not list(tmp_path.glob("*t2*.mp4")), "nothing is exported"
 
 
 @needs_ffmpeg

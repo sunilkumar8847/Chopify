@@ -1305,6 +1305,19 @@ def _run_project(path, action, preview, pick, resume, progress):
                     except Exception as exc:
                         print(f"Facecam detection over the whole video failed ({exc}); "
                               "each clip is checked on its own.", flush=True)
+            # Gaming Shorts: a streamer webcam anywhere in the video means every
+            # vertical clip is the stacked layout (render_clips.render).
+            gaming_cam = None
+            if options["aspect"] == "9:16" and options["layout"] == "single":
+                import gamelayout
+                try:
+                    duration_s = float(data.get("duration") or 0)
+                    gaming_cam = (gamelayout.cached_facecam(path) if render_from_sections
+                                  or duration_s <= 0 else
+                                  gamelayout.project_facecam(source, duration_s, path))
+                except Exception as exc:     # noqa: BLE001 - each clip still checks itself
+                    print(f"Facecam detection over the whole video failed ({exc}); "
+                          "each clip is checked on its own.", flush=True)
             key_options = ({k: v for k, v in options.items() if k not in STREAM_KEYS}
                            if options["layout"] != "stream" else options)
             loaded_sections = {}
@@ -1423,8 +1436,16 @@ def _run_project(path, action, preview, pick, resume, progress):
                         caption=options["caption"], source_offset=source_offset,
                         framing_mode=options["framing"],
                         stream=(stream_args if options["aspect"] == "9:16" else None),
+                        gaming_facecam=gaming_cam,
                         **(campaign_render_args(campaign_plan, render_campaign, segment)
                            if campaign_plan else {}))
+                except render_clips.LayoutError as exc:
+                    # the gaming layout could not be built: nothing exported
+                    print(f"Clip {segment['id']}: {exc}", flush=True)
+                    render_errors.append({"clip": segment["id"], "error": str(exc),
+                                          "needs_review": True})
+                    save_project(path, state)
+                    continue
                 except render_clips.DurationError as exc:
                     # the encoded file missed the story limits: nothing exported
                     print(f"Clip {segment['id']}: {exc}", flush=True)

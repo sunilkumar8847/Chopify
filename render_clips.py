@@ -37,7 +37,7 @@ ASPECTS = {
 DEFAULT_ASPECT = "16:9"
 # Part of every render cache key: bump when output pixels change
 # (2: square pixels, setsar=1).
-RENDER_VERSION = 2
+RENDER_VERSION = 4      # 4: gaming Shorts: whole gameplay fitted, measured webcam edges
 
 # Phase 4: caption safe areas as fractions of the output frame (see
 # caption_geometry). 16:9 keeps its original fixed margins.
@@ -840,6 +840,11 @@ class DurationError(ValueError):
     """The finished clip's measured duration is outside the story limits."""
 
 
+class LayoutError(ValueError):
+    """A gaming layout was asked for but the streamer webcam was not found:
+    nothing is rendered (never a full frame with the webcam floating in it)."""
+
+
 def check_story_duration(check, limits):
     """Raise DurationError when the measured duration in a verify_output
     report is outside ``limits`` (min_s, max_s); exact, no tolerance."""
@@ -920,6 +925,35 @@ def _fit_graph(src_label, out_label, W, H, tw, th, band_center, bars=None):
             f"[fitblur][fitfront]overlay=0:{y}{out_label}")
 
 
+GAME_FIT_TOLERANCE = 0.02  # aspect this close to the panel's: fill it directly
+GAME_BG_BLUR = 18          # sigma of the background copy (at 1/4 size)
+GAME_BG_DIM = -0.12        # brightness of the background copy
+
+
+def contain_box(sw, sh, tw, th):
+    """(x, y, w, h) of an sw x sh picture fitted (contain) and centred in
+    tw x th: aspect kept, nothing cut off, even sizes."""
+    s = min(tw / float(sw), th / float(sh))
+    fw, fh = min(tw, _even(sw * s)), min(th, _even(sh * s))
+    return (tw - fw) // 4 * 2, (th - fh) // 4 * 2, fw, fh
+
+
+def _contain_on_blur(src, out_label, sw, sh, tw, th, tag):
+    """``src`` (a filter chain giving an sw x sh picture) fitted whole and
+    centred in tw x th over an enlarged, blurred, darker copy of itself.
+    A picture with (nearly) the panel's aspect fills it directly."""
+    if abs(sw / float(sh) / (tw / float(th)) - 1) <= GAME_FIT_TOLERANCE:
+        return f"{src},scale={tw}:{th},setsar=1{out_label}"
+    x, y, fw, fh = contain_box(sw, sh, tw, th)
+    bw, bh = _even(tw / 4), _even(th / 4)
+    return (f"{src},split=2[{tag}bg][{tag}fg];"
+            f"[{tag}bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+            f"gblur=sigma={GAME_BG_BLUR / 4:.1f},scale={tw}:{th},"
+            f"eq=brightness={GAME_BG_DIM}:saturation=0.9,setsar=1[{tag}blur];"
+            f"[{tag}fg]scale={fw}:{fh},setsar=1[{tag}front];"
+            f"[{tag}blur][{tag}front]overlay={x}:{y}{out_label}")
+
+
 def _track_graph(src_label, out_label, cmd_name, cw, ch, x, y0, tw, th):
     return (f"{src_label}sendcmd=f={cmd_name},crop@track={cw}:{ch}:{x}:{y0},"
             f"scale={tw}:{th}{out_label}")
@@ -929,60 +963,55 @@ STREAM_BG = "0x0b0d12"      # leftover space around the webcam (dark, not black)
 STREAM_BG_YUV = "y=18:u=129:v=126"
 
 
-def _contain(sw, sh, tw, th):
-    """Filters fitting an sw x sh picture inside tw x th: aspect kept, nothing
-    cut off, the rest dark."""
-    s = min(tw / float(sw), th / float(sh))
-    fw, fh = min(tw, _even(sw * s)), min(th, _even(sh * s))
-    px, py = (tw - fw) // 4 * 2, (th - fh) // 4 * 2
-    return f"scale={fw}:{fh},setsar=1,pad={tw}:{th}:{px}:{py}:color={STREAM_BG}"
+def _measure_webcam(lay, source, start, duration, W, H):
+    """Add the webcam's measured edges (gamelayout.webcam_edges) to the layout
+    so the top panel keeps the whole head and shoulders. Never fails a render."""
+    cam = lay.get("facecam") or {}
+    if not cam.get("found") or cam.get("edges") is not None:
+        return
+    import gamelayout
+    try:
+        cam["edges"] = gamelayout.webcam_edges(source, start, duration, cam["region"], W, H,
+                                               cam.get("face"))
+    except Exception as exc:        # noqa: BLE001 - the safety inset is used instead
+        print(f"  webcam edges not measured ({exc}); the safety inset is used", flush=True)
+        cam["edges"] = {}
 
 
 def _stream_graph(W, H, tw, th, top_h, lay, cmd_name):
     """Streamer on top, gameplay below ([base]); see gamelayout.py.
 
-    The two panels never share source pixels. Top: the whole webcam region
-    (gamelayout.facecam_box), scaled to fit - aspect kept, nothing cropped
-    off, no zoom into the face - on a dark background. Bottom: a crop with
-    the panel's aspect taken only from the gameplay area (the part of the
-    frame beside, above or below the webcam: gamelayout.gameplay_area),
-    following the tracked subject inside that area; the "wide" framing shows
-    the whole gameplay area fitted over a blurred copy of itself. So no
-    webcam pixel can reach the gameplay panel and nothing is painted over.
-    During full-screen camera shots (no gameplay in the source) the top shows
-    the whole camera frame and the bottom stays dark, so the streamer still
-    appears once. Every crop is in source pixels and inside the source."""
+    The two panels never share source pixels. Top (rows 0..top_h-1): a crop
+    with the panel's aspect from inside the webcam region
+    (gamelayout.streamer_crop: its measured edges where the person reaches
+    them), filling the whole panel, placed on the face. Bottom (the rest):
+    the whole gameplay area (the part of the frame beside, above or below
+    the webcam: gamelayout.gameplay_area), fitted whole and centred so its
+    subtitles and HUD stay visible, over an enlarged, blurred, darker copy of
+    that same area (_contain_on_blur); it fills the panel directly when its
+    aspect matches. Neither is stretched, and no webcam pixel reaches the
+    gameplay panel, not even its background. During full-screen camera
+    shots (no gameplay in the source) the top shows the middle of the camera
+    frame and the bottom stays dark, so the streamer still appears once.
+    Every crop is in source pixels and inside the source."""
     import gamelayout
     bottom_h = th - top_h
     region = lay["facecam"]["region"]
-    rx, ry, rw, rh = gamelayout.facecam_box(region, W, H)
+    rx, ry, rw, rh = gamelayout.streamer_crop(region, W, H, tw, top_h,
+                                              lay["facecam"].get("face"),
+                                              edges=lay["facecam"].get("edges"))
     bars = lay.get("bars") or (0.0, 0.0)
     area = lay.get("gameplay_area") or gamelayout.gameplay_area(region, W, H, tw, bottom_h, bars)
     ax, ay, aw, ah = area["box"]
-    gw, gh = area["crop"]
     bw, bh = _even(tw / 8), _even(top_h / 8)
     shots = lay.get("camera_shots") or []
     outputs = ["camsrc", "gamesrc"] + (["shotsrc", "shotbg"] if shots else [])
     graph = [f"[0:v]split={len(outputs)}" + "".join(f"[{o}]" for o in outputs)]
-    graph.append(f"[camsrc]crop={rw}:{rh}:{rx}:{ry},{_contain(rw, rh, tw, top_h)}[camtop]")
-    if lay.get("framing") == "wide":
-        graph.append(f"[gamesrc]crop={aw}:{ah}:{ax}:{ay}[garea]")
-        graph.append(_fit_graph("[garea]", "[game]", aw, ah, tw, bottom_h, 0.5))
-    else:
-        gy = ay + (ah - gh) // 4 * 2
-        lo, hi = ax, ax + aw - gw
-        path = lay.get("path") or []
-        if path:
-            import framing
-            lines = framing.sendcmd_lines(path, gw, W, x_range=(lo, hi))
-            first = int(lines[0].split()[-1].rstrip(";"))
-            lay["_sendcmd"] = lines
-            graph.append(f"[gamesrc]sendcmd=f={cmd_name},crop@track={gw}:{gh}:{first}:{gy},"
-                         f"scale={tw}:{bottom_h},setsar=1[game]")
-        else:                   # no subject to follow: the middle of the area
-            x = lo + (hi - lo) // 4 * 2
-            graph.append(f"[gamesrc]crop={gw}:{gh}:{x}:{gy},scale={tw}:{bottom_h},"
-                         f"setsar=1[game]")
+    # top: only webcam pixels, filling the whole panel (gamelayout.streamer_crop)
+    graph.append(f"[camsrc]crop={rw}:{rh}:{rx}:{ry},scale={tw}:{top_h},setsar=1[camtop]")
+    # bottom: the whole gameplay area (subtitles, HUD), fitted, never cropped
+    graph.append(_contain_on_blur(f"[gamesrc]crop={aw}:{ah}:{ax}:{ay}", "[game]",
+                                  aw, ah, tw, bottom_h, "game"))
     hidden = lay.get("facecam_hidden") or []
     if hidden:
         # The source shows no webcam here: a dim blur instead of a wrong picture.
@@ -996,7 +1025,8 @@ def _stream_graph(W, H, tw, th, top_h, lay, cmd_name):
         top, bottom = "[camtop]", "[game]"
     if shots:
         enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in shots)
-        graph.append(f"[shotsrc]{_contain(W, H, tw, top_h)}[shottop]")
+        sx, sy, sw, sh = gamelayout.cover_crop((0, 0, W, H), tw, top_h)
+        graph.append(f"[shotsrc]crop={sw}:{sh}:{sx}:{sy},scale={tw}:{top_h},setsar=1[shottop]")
         graph.append(f"[shotbg]scale={_even(tw / 8)}:{_even(bottom_h / 8)},lutyuv={STREAM_BG_YUV},"
                      f"scale={tw}:{bottom_h},setsar=1[shotbottom]")
         graph.append(f"{top}[shottop]overlay=0:0:enable='{enable}'[topfinal]")
@@ -1038,10 +1068,14 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
            do_tighten=False, loudnorm=False, preview=False, brand=None,
            layout="single", centers=(0.25, 0.75), caption=None,
            source_offset=0.0, framing_mode="auto", logo=None, overlays=None, size=None,
-           extra_meta=None, stream=None, duration_limits=None):
+           extra_meta=None, stream=None, duration_limits=None, gaming_facecam=None):
     """Render one clip. ``duration_limits`` (min_s, max_s): the finished
     file's own measured duration must lie inside them (story projects),
-    otherwise nothing is exported and DurationError is raised."""
+    otherwise nothing is exported and DurationError is raised.
+    ``gaming_facecam``: the streamer webcam found over the whole video
+    (gamelayout.project_facecam). When it is found, a vertical clip is always
+    the stacked gaming layout (streamer on top, gameplay below), never a
+    crop of the full frame with the webcam floating over the gameplay."""
     import framing
     import hinglish
     from captions import write_srt
@@ -1120,7 +1154,7 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
     if layout == "stream":
         import gamelayout
         stream = dict(stream or {})
-        split = float(stream.get("split") or gamelayout.SPLIT_DEFAULT)
+        split = gamelayout.SPLIT_DEFAULT        # fixed 38/62 (any other value ignored)
         top_h = _even(th * split)
         stream_lay = gamelayout.analyze_clip(
             render_src, local_start, dur, framing=stream.get("framing") or "track",
@@ -1138,13 +1172,20 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         if stream_lay["facecam"].get("found"):
             plan = {"mode": "stream", "stats": {}}
         else:
-            stream_info["reason"] = ("Streamer layout not applied: the facecam was not found ("
-                                     + str(stream_lay["facecam"].get("reason") or "unknown")
-                                     + "). Mark the facecam region in Studio.")
-            print("  " + stream_info["reason"], flush=True)
-            layout = "single"
+            # Never fall back to the full frame: that shows the webcam
+            # floating over the gameplay. Stop and say why.
+            raise LayoutError("Streamer layout not rendered: the streamer webcam was not found ("
+                              + str(stream_lay["facecam"].get("reason") or "unknown")
+                              + "). Mark the facecam region in Studio and render again.")
+    gaming_cam = (gaming_facecam if aspect == "9:16" and layout == "single"
+                  and isinstance(gaming_facecam, dict) and gaming_facecam.get("found")
+                  else None)
     if layout == "stream":
         pass
+    elif gaming_cam:
+        # A streamer webcam over gameplay: always the stacked layout, whatever
+        # the framing option or where the webcam sits.
+        plan = {"mode": "facecam", "stats": {"selected_by": "streamer webcam in the video"}}
     elif layout == "split":
         plan = {"mode": "split", "centers": tuple(centers), "stats": {"manual": True}}
     elif reframe:
@@ -1164,7 +1205,11 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
         top_h = _even(th * gamelayout.SPLIT_DEFAULT)
         stream_lay = gamelayout.analyze_clip(render_src, local_start, dur, framing="track",
                                              panel=(tw, th - top_h), size=(W, H),
+                                             project_facecam=gaming_cam,
                                              fallback_face=plan.get("facecam"))
+        if not stream_lay["facecam"].get("found"):
+            raise LayoutError("Gaming layout not rendered: the streamer webcam could not be "
+                              "located in this clip. Mark the facecam region in Studio.")
         plan.setdefault("stats", {}).update({
             "split": [round(top_h / float(th), 3), round(1 - top_h / float(th), 3)],
             "facecam_region": stream_lay["facecam"].get("region"),
@@ -1197,6 +1242,7 @@ def render(seg, words, source, W, H, workdir, aspect, out_dir=None, style=DEFAUL
 
     # ---- picture graph -> [base]
     if mode in ("stream", "facecam"):
+        _measure_webcam(stream_lay, render_src, local_start, dur, W, H)
         graph = _stream_graph(W, H, tw, th, top_h, stream_lay, cmd_name)
         if stream_lay.get("_sendcmd"):
             (out_dir / cmd_name).write_text("\n".join(stream_lay.pop("_sendcmd")) + "\n",
@@ -1469,8 +1515,7 @@ def stream_still(source, t, W, H, stream, out_png, window=4.0):
     import gamelayout
     stream = dict(stream or {})
     tw, th = ASPECTS["9:16"][:2]
-    split = float(stream.get("split") or gamelayout.SPLIT_DEFAULT)
-    top_h = _even(th * split)
+    top_h = _even(th * gamelayout.SPLIT_DEFAULT)         # fixed 38/62
     start = max(0.0, float(t) - window / 2)
     lay = gamelayout.analyze_clip(source, start, window, framing=stream.get("framing") or "track",
                                   facecam_manual=stream.get("facecam"),
@@ -1480,6 +1525,7 @@ def stream_still(source, t, W, H, stream, out_png, window=4.0):
         return lay
     out_png = Path(out_png)
     cmd_name = "_still-crop.cmd"
+    _measure_webcam(lay, source, start, window, W, H)
     graph = _stream_graph(W, H, tw, th, top_h, lay, cmd_name)
     lines = lay.pop("_sendcmd", None)
     if lines:

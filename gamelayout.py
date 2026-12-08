@@ -618,6 +618,185 @@ def facecam_box(region, W, H, pad=CAM_PAD):
     return int(x1), int(y1), int(max(2, x2 - x1)), int(max(2, y2 - y1))
 
 
+CAM_INSET = 0.01            # of the frame, taken off each side for the top panel
+CAM_INSET_REL = 0.04        # plus this share of the webcam's own width / height
+                            # (as CAM_PAD: a detected border is only accurate to a
+                            # few pixels, so the webcam frame and gameplay stay out)
+FACE_LINE = 0.45            # the face's height in the top panel when it is cut
+
+
+EDGE_SAFETY = 3             # px kept inside a measured webcam edge
+EDGE_FRAMES = 5             # frames of the clip the edges are measured on
+EDGE_MIN_STEP = 12          # luma step that counts as the webcam's edge
+HEAD_ABOVE = 1.0            # face heights above the face centre: top of the head
+SHOULDERS_WIDE = 1.6        # face widths either side of the face centre
+SHOULDERS_BELOW = 2.5       # face heights below the face centre
+
+
+def person_box(face, W, H):
+    """(x1, y1, x2, y2) in pixels the streamer's head and shoulders roughly
+    take, from the face (centre x, centre y, w, h, normalized)."""
+    fx, fy, fw, fh = face[0] * W, face[1] * H, face[2] * W, face[3] * H
+    return (fx - SHOULDERS_WIDE * fw, fy - HEAD_ABOVE * fh,
+            fx + SHOULDERS_WIDE * fw, fy + SHOULDERS_BELOW * fh)
+
+
+def _insets(region, W, H, inset=CAM_INSET):
+    x, y, w, h = region
+    return (inset + CAM_INSET_REL * w) * W, (inset + CAM_INSET_REL * h) * H
+
+
+def _edge_in(profiles, lo, hi, inner):
+    """Position of the webcam edge in 1-D luma ``profiles`` (one per frame)
+    between index lo and hi: the step between i and i+1. In each frame the
+    most inward clear step counts (a border has a step on both sides: its
+    inner one is the picture's edge), then the most inward over the frames
+    (``inner`` "max" or "min"), so an error only moves the crop inwards.
+    None when not every frame shows a clear step there."""
+    import numpy as np
+    found = []
+    for prof in profiles:
+        seg = prof[lo:hi + 1]
+        if len(seg) < 3:
+            return None
+        steps = np.abs(np.diff(seg))
+        peak = float(steps.max())
+        if peak < max(EDGE_MIN_STEP, 4 * float(np.median(steps))):
+            return None
+        clear = np.nonzero(steps >= max(EDGE_MIN_STEP, 0.5 * peak))[0]
+        found.append(lo + int(clear.max() if inner == "max" else clear.min()))
+    return max(found) if inner == "max" else min(found)
+
+
+def webcam_edges(source, start, duration, region, W, H, face, count=EDGE_FRAMES):
+    """Measured webcam edges (pixels) on the sides where the safety inset
+    would cut into the streamer's head or shoulders: {"top": first row,
+    "bottom": row after the last, "left": first column, "right": column
+    after the last} of the webcam picture, EDGE_SAFETY inside its edge. A
+    side is only measured inside the detected region plus the inset band
+    (never further out), and only kept when every sampled frame shows the
+    edge; otherwise the inset applies there. {} when nothing is cut.
+    Without a face (a region marked by hand) every side is measured."""
+    import numpy as np
+    x, y, w, h = region
+    rx1, ry1 = int(math.floor(x * W)), int(math.floor(y * H))
+    rx2, ry2 = int(math.ceil((x + w) * W)), int(math.ceil((y + h) * H))
+    ix, iy = _insets(region, W, H)
+    if face:
+        px1, py1, px2, py2 = person_box(face, W, H)
+        need = {"top": ry1 + iy > py1, "bottom": ry2 - iy < py2,
+                "left": rx1 + ix > px1, "right": rx2 - ix < px2}
+    else:
+        need = dict.fromkeys(("top", "bottom", "left", "right"), True)
+    if not any(need.values()):
+        return {}
+    m = 4                                     # look a little outside too
+    cx1, cy1 = max(0, rx1 - m), max(0, ry1 - m)
+    cx1, cy1 = cx1 - cx1 % 2, cy1 - cy1 % 2   # 4:2:0 video crops on even pixels
+    cx2, cy2 = min(W, rx2 + m), min(H, ry2 + m)
+    cw, ch = _floor_even(cx2 - cx1), _floor_even(cy2 - cy1)
+    frames = []
+    for k in range(count):
+        t = start + duration * (k + 0.5) / count
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.3f}", "-i",
+                              str(source), "-frames:v", "1", "-vf",
+                              f"crop={cw}:{ch}:{cx1}:{cy1}", "-f", "rawvideo", "-pix_fmt",
+                              "gray", "-"], capture_output=True, check=True,
+                             timeout=60).stdout
+        if len(raw) >= cw * ch:
+            frames.append(np.frombuffer(raw[:cw * ch], np.uint8).reshape(ch, cw)
+                          .astype(float))
+    if len(frames) < 2:
+        return {}
+    # profiles across the middle 70 % of the other axis (away from corners)
+    mx1, mx2 = int(0.15 * cw), max(int(0.15 * cw) + 1, int(0.85 * cw))
+    my1, my2 = int(0.15 * ch), max(int(0.15 * ch) + 1, int(0.85 * ch))
+    rows = [f[:, mx1:mx2].mean(axis=1) for f in frames]
+    cols = [f[my1:my2, :].mean(axis=0) for f in frames]
+    edges = {}
+    band_y, band_x = int(math.ceil(iy)), int(math.ceil(ix))
+    if need["top"]:
+        lo = max(0, ry1 - cy1 - 3)
+        e = _edge_in(rows, lo, ry1 - cy1 + band_y, "max")
+        if e is not None:
+            edges["top"] = max(ry1, cy1 + e + 1 + EDGE_SAFETY)
+    if need["bottom"]:
+        hi = min(ch - 1, ry2 - cy1 + 2)
+        e = _edge_in(rows, max(0, ry2 - cy1 - band_y), hi, "min")
+        if e is not None:
+            edges["bottom"] = min(ry2, cy1 + e + 1 - EDGE_SAFETY)
+    if need["left"]:
+        e = _edge_in(cols, max(0, rx1 - cx1 - 3), rx1 - cx1 + band_x, "max")
+        if e is not None:
+            edges["left"] = max(rx1, cx1 + e + 1 + EDGE_SAFETY)
+    if need["right"]:
+        hi = min(cw - 1, rx2 - cx1 + 2)
+        e = _edge_in(cols, max(0, rx2 - cx1 - band_x), hi, "min")
+        if e is not None:
+            edges["right"] = min(rx2, cx1 + e + 1 - EDGE_SAFETY)
+    # only where it gives the person more room than the inset
+    keep = {"top": lambda v: v < ry1 + iy, "bottom": lambda v: v > ry2 - iy,
+            "left": lambda v: v < rx1 + ix, "right": lambda v: v > rx2 - ix}
+    return {k: int(v) for k, v in edges.items() if keep[k](v)}
+
+
+def streamer_crop(region, W, H, panel_w, panel_h, face=None, inset=CAM_INSET, edges=None):
+    """The top panel's picture in source pixels (x, y, w, h): the largest crop
+    with the panel's aspect inside the webcam region, so the streamer fills
+    the whole panel without being stretched.
+
+    The region is first shrunk on each side by ``inset`` of the frame plus
+    CAM_INSET_REL of the region (never grown): a detected edge can be off by
+    about 1 % of the frame, so the webcam's border and the gameplay just
+    outside it cannot reach the top panel. ``edges`` (webcam_edges) replace
+    the inset on sides where it would cut into the person. The
+    cut side is placed on the face (``face`` = centre x, centre y, w, h,
+    normalized): centred across, and the face at FACE_LINE of the height, so
+    head and shoulders stay in; without a face, the middle."""
+    x, y, w, h = region
+    ix, iy = inset + CAM_INSET_REL * w, inset + CAM_INSET_REL * h
+    edges = edges or {}
+    x1 = math.ceil((x + ix) * W - 1e-9) if edges.get("left") is None else edges["left"]
+    y1 = math.ceil((y + iy) * H - 1e-9) if edges.get("top") is None else edges["top"]
+    x1 = min(W - 4, max(0, int(x1), math.floor(x * W)))
+    y1 = min(H - 4, max(0, int(y1), math.floor(y * H)))
+    x1, y1 = x1 + x1 % 2, y1 + y1 % 2
+    x2 = math.floor((x + w - ix) * W + 1e-9) if edges.get("right") is None else edges["right"]
+    y2 = math.floor((y + h - iy) * H + 1e-9) if edges.get("bottom") is None else edges["bottom"]
+    x2 = max(x1 + 4, min(W, int(x2), math.ceil((x + w) * W)))
+    y2 = max(y1 + 4, min(H, int(y2), math.ceil((y + h) * H)))
+    bw, bh = x2 - x1, y2 - y1
+    aspect = panel_w / float(panel_h)
+    if bw / float(bh) > aspect:          # wider than the panel: cut the sides
+        ch = _floor_even(bh)
+        cw = _floor_even(ch * aspect)
+    else:                                # taller: cut top and bottom
+        cw = _floor_even(bw)
+        ch = _floor_even(cw / aspect)
+    cw, ch = max(2, min(cw, _floor_even(bw))), max(2, min(ch, _floor_even(bh)))
+    if face:
+        fx, fy = face[0] * W, face[1] * H
+    else:
+        fx, fy = x1 + bw / 2.0, y1 + bh / 2.0 + (FACE_LINE - 0.5) * ch
+    cx = int(round(min(max(fx - cw / 2.0, x1), x2 - cw)))
+    cy = int(round(min(max(fy - FACE_LINE * ch, y1), y2 - ch)))
+    cx, cy = cx - cx % 2, cy - cy % 2    # even for 4:2:0 video, still inside
+    cx, cy = max(cx, x1), max(cy, y1)
+    return int(cx), int(cy), int(cw), int(ch)
+
+
+def cover_crop(box, panel_w, panel_h):
+    """The largest centred crop with the panel's aspect inside ``box``
+    (x, y, w, h in pixels): fills the panel, nothing stretched."""
+    x, y, w, h = box
+    aspect = panel_w / float(panel_h)
+    ch = _floor_even(min(h, w / aspect))
+    cw = _floor_even(min(w, ch * aspect))
+    cx = x + (w - cw) // 4 * 2
+    cy = y + (h - ch) // 4 * 2
+    return int(cx), int(cy), max(2, cw), max(2, ch)
+
+
 def active_rows(H, bars=(0.0, 0.0)):
     """(first row, height) of the picture between letterbox bars."""
     top, bottom = bars or (0.0, 0.0)
@@ -878,6 +1057,14 @@ def analyze_clip(source, start, duration, framing="track", facecam_manual=None,
     if not cam.get("found") and project_facecam and project_facecam.get("found"):
         cam = {**project_facecam, "method": project_facecam.get("method", "") +
                " (from the whole video)"}
+    elif (cam.get("found") and not facecam_manual and project_facecam
+          and project_facecam.get("found") and cam.get("face")
+          and _inside(cam["face"][:2], region_box(project_facecam["region"]))):
+        # The same webcam: its outline found over the whole video (many frames
+        # spread over it) is steadier than one clip's few seconds, where a
+        # person box can stretch it. The clip's face still places the crop.
+        cam = {**project_facecam, "face": cam["face"],
+               "method": project_facecam.get("method", "") + " (whole video; clip agrees)"}
     if not cam.get("found") and fallback_face:
         region, method = region_around_face(tuple(fallback_face)[:4], (),
                                             samples.get("gray") or [])
@@ -888,6 +1075,21 @@ def analyze_clip(source, start, duration, framing="track", facecam_manual=None,
     result["detector"] = samples.get("detector")
     result["face_detector"] = samples.get("face_detector")
     return result
+
+
+def cached_facecam(cache_dir):
+    """The whole-video facecam saved by project_facecam (by this VERSION), or
+    None: for renders from downloaded sections, where the full video that
+    was checked is not at hand."""
+    import json
+    try:
+        data = json.loads((Path(cache_dir) / "facecam.json").read_text(encoding="utf-8"))
+        identity = data.get("identity") or []
+        if len(identity) > 3 and identity[3] == VERSION:
+            return data.get("facecam")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def project_facecam(source, duration, cache_dir, count=48, size=None):

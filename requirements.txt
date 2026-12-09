@@ -1,9 +1,32 @@
-# Viral clip pipeline - fully local, no paid APIs
-yt-dlp
-yt-dlp-ejs   # YouTube challenge solver used with the Node.js runtime (ytdlp.py)
-faster-whisper
-opencv-python
-numpy
-python-dotenv   # reads .env (provider API keys); see docs/AI.md
-rapidocr-onnxruntime   # optional: scene OCR (Phase 4)
-# Captions are burnt in via ffmpeg's ASS engine (no extra package needed).
+# Chopify - runtime Python packages (Python 3.11 or newer; tested on 3.12).
+# Install with:  .venv\Scripts\python -m pip install -r requirements.txt
+#
+# Not installed by pip, install them separately (see README.md):
+#   FFmpeg and ffprobe on PATH   video and audio processing, rendering
+#   Node.js                      lets yt-dlp read YouTube
+#   Ollama (optional)            local AI models
+#   NVIDIA driver (optional)     NVENC encoding and GPU Whisper
+
+# Downloading (YouTube and direct links)
+yt-dlp>=2026.11.23
+yt-dlp-ejs>=0.8.0             # YouTube challenge solver, used with Node.js (ytdlp.py)
+
+# Transcription (local Whisper; models download on first use)
+faster-whisper>=1.2.1
+
+# Video analysis, framing and the gaming layout
+opencv-python>=5.1
+numpy>=2.0
+
+# Configuration: reads API keys and limits from .env
+python-dotenv>=1.1
+
+# Scene text (OCR) for gameplay scene labels
+rapidocr-onnxruntime>=1.4.4
+
+# Optional: better text extraction from PDF campaign briefs. Without it a
+# built-in reader is used. Not installed by default: with it, a PDF that
+# has no cross-reference table fails instead of falling back.
+# pypdf
+
+# Captions are burnt in with FFmpeg's ASS engine (no extra package needed).

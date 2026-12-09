@@ -1,1 +1,6 @@
+# Chopify - packages for development and testing (in addition to requirements.txt).
+# Install with:  .venv\Scripts\python -m pip install -r requirements-dev.txt
+# Browser tests also need Microsoft Edge or Google Chrome installed.
+-r requirements.txt
 pytest>=8.0
+pillow>=10.0                  # tools/make_social_preview.py

@@ -227,6 +227,7 @@ def world(tmp_path, social):
     pub = Publisher(tmp_path / "projects", account, uploads, directory=tmp_path / "config",
                     http=social, clock=clock)
     pub.port = 8765
+    native_routes(pub)
     pid, clip = clip_in(tmp_path / "projects")
 
     class World:
@@ -235,6 +236,18 @@ def world(tmp_path, social):
     w.__dict__.update(clock=clock, google=google, account=account, uploads=uploads, pub=pub,
                       pid=pid, clip=clip, social=social, tmp=tmp_path)
     return w
+
+
+NATIVE_ROUTES = {"zero_cost": False, "instagram": "native", "tiktok": "native", "x": "native"}
+
+
+def native_routes(pub):
+    """These tests exercise the native adapters (the default routes are Rizamo
+    for Instagram and manual export for TikTok and X; see test_rizamo.py). The
+    native TikTok draft upload is disabled in the product and enabled here only
+    to keep its adapter tested."""
+    pub.tiktok_native_enabled = True
+    pub.set_routes(NATIVE_ROUTES)
 
 
 def clip_in(root, name="001-ab12-bank-heist.mp4", seconds=95.1, size=200_000, seed=1):
@@ -405,9 +418,8 @@ def test_tiktok_oauth_uses_pkce_and_reads_the_creator(world, social):
     assert query["code_challenge_method"] == "S256"
     assert query["scope"] == "user.info.basic,video.upload", "no video.publish by default"
     verifier = social.verifiers["tiktok"]
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()) \
-        .rstrip(b"=").decode()
-    assert challenge == query["code_challenge"]
+    # Login Kit for Desktop: the challenge is the hex SHA-256 of the verifier.
+    assert hashlib.sha256(verifier.encode()).hexdigest() == query["code_challenge"]
     conn = world.pub.connections()["tiktok"]
     assert conn["state"] == S.CONNECTED and conn["account"]["name"] == "GTA Clips"
     assert conn["mode"] == "draft" and conn["direct_post"]["enabled"] is False
@@ -434,8 +446,8 @@ def test_tiktok_draft_upload_is_never_called_published_until_tiktok_says_so(worl
     world.clock.advance(60)
     world.pub.queue.step(job["id"])                 # SEND_TO_USER_INBOX
     job = world.pub.queue.get(job["id"])
-    assert job["state"] == S.DRAFT_UPLOADED
-    assert job["label"] == "Draft uploaded to TikTok, awaiting user completion"
+    assert job["state"] == S.AWAITING_USER
+    assert job["label"] == "Awaiting the creator to complete publishing inside TikTok"
     assert "inbox" in job["detail"] and job["result"] == {}
     world.clock.advance(3600)
     world.pub.queue.process()                       # the creator posted it in TikTok
@@ -639,8 +651,13 @@ def test_youtube_goes_through_the_existing_upload_queue(world):
     [entry] = world.uploads.entries()
     assert entry["state"] == "queued" and entry["approved_at"], "approved by the Publish confirm"
     assert entry["metadata"]["title"] == "Bank heist gone wrong"
-    assert world.pub.queue.get(job["id"])["state"] == S.UPLOADING
+    job = world.pub.queue.get(job["id"])
+    assert job["state"] == S.QUEUED and job["label"] == "Queued", "not sending anything yet"
     world.uploads.process()                          # the existing worker uploads it
+    world.clock.advance(10)
+    job = world.pub.queue.step(job["id"])
+    assert job["state"] == S.PROCESSING, "YouTube has the file, not yet the finished video"
+    world.uploads.check_processing()
     job = run_until_settled(world.pub, job["id"])
     entry = world.uploads.entries()[0]
     assert entry["state"] == "uploaded" and len(world.google.inserts) == 1
@@ -673,6 +690,7 @@ def test_all_four_platforms_together_and_independent(world, social):
         world.clock.advance(120)
         world.pub.queue.process()
         world.uploads.process()
+        world.uploads.check_processing()
     states = {j["platform"]: j["state"] for j in world.pub.jobs_for(world.pid, world.clip.name)}
     assert states == {"youtube": S.PUBLISHED, "instagram": S.PUBLISHED,
                       "tiktok": S.PUBLISHED, "x": S.FAILED}
@@ -801,6 +819,7 @@ def test_the_real_network_is_blocked_in_tests():
 def studio(tmp_path, social, monkeypatch):
     monkeypatch.setattr(transport, "default", social)
     httpd = dashboard.make_server(tmp_path / "projects", port=0)
+    native_routes(httpd.app.publisher)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     httpd.base = f"http://127.0.0.1:{httpd.server_port}"
     yield httpd

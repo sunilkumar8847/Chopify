@@ -193,16 +193,25 @@ def test_published_only_when_youtube_confirms_an_upload(studio):
     app.share_prepare(pid, clip.name, ["youtube", "instagram", "tiktok", "x"], TEXT)
     entry = app.uploads.entries()[0]
 
-    def destinations(state, url=None):
-        app.uploads._save([{**entry, "state": state, "url": url}])
+    def destinations(state, url=None, **more):
+        app.uploads._save([{**entry, "state": state, "url": url, **more}])
         return app.share_project(pid)["clips"][0]["destinations"]
     assert destinations("draft")["youtube"]["label"] == "Ready to upload"
-    assert destinations("queued")["youtube"]["status"] == "uploading"
-    assert destinations("uploading")["youtube"]["status"] == "uploading"
+    assert destinations("queued")["youtube"]["label"] == "Queued", "nothing is being sent"
+    assert destinations("uploading")["youtube"]["status"] == "preparing"
+    assert destinations("uploading", session="s")["youtube"]["status"] == "uploading"
+    old = destinations("uploading", session="s", last_progress_at=1.0)["youtube"]
+    assert old["status"] == "stalled", "no progress never looks active"
     assert destinations("failed")["youtube"]["status"] == "failed"
-    assert destinations("quota_wait")["youtube"]["status"] == "needs_attention"
-    assert destinations("uploaded")["youtube"]["status"] == "uploading", "no URL yet"
-    done = destinations("uploaded", "https://youtube.com/shorts/v1")
+    assert destinations("failed", next_attempt=9e9)["youtube"]["label"] == "Retry scheduled"
+    assert destinations("quota_wait")["youtube"]["status"] == "rate_limited"
+    assert destinations("needs_attention")["youtube"]["status"] == "needs_attention"
+    url = "https://youtube.com/shorts/v1"
+    assert destinations("uploaded", url)["youtube"]["label"] == "Processing on YouTube"
+    done = destinations("uploaded", url, youtube_status="processed", privacy_status="private")
+    assert done["youtube"]["label"] == "On YouTube (private)"
+    done = destinations("uploaded", url, youtube_status="processed", privacy_status="public")
+    assert done["youtube"]["label"] == "Published"
     assert done["youtube"]["status"] == "published"
     assert done["youtube"]["url"] == "https://youtube.com/shorts/v1"
     assert destinations("cancelled")["youtube"]["status"] == "not_prepared"

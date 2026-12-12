@@ -219,7 +219,7 @@ def youtube_id(source):
         else:
             bits = [b for b in parts.path.split("/") if b]
             candidate = bits[1] if len(bits) >= 2 and bits[0] in {
-                "live", "shorts", "embed", "v"} else ""
+                "live", "shorts", "embed", "v", "video"} else ""
     else:
         return None
     return candidate if YOUTUBE_ID.match(candidate or "") else None
@@ -607,7 +607,7 @@ def pipeline(path, state, uploads=()):
     if uploads and not has["upload"]:
         states = {u.get("state") for u in uploads}
         result["upload"] = ("active" if states & {"uploading", "queued", "quota_wait"} else
-                            "failed" if "failed" in states else "pending")
+                            "failed" if states & {"failed", "needs_attention"} else "pending")
     return result
 
 

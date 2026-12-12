@@ -1425,13 +1425,16 @@
           aria-labelledby="settings-publishing-title">
           <div class="panel-title">
             <h2 id="settings-publishing-title">Publishing accounts</h2>
-            <span>Instagram · TikTok · X</span>
+            <span>Rizamo · Instagram · TikTok · X</span>
           </div>
           <p class="section-intro">
-            Each platform needs your own developer app (see docs/PUBLISHING.md). Secrets are
+            By default Instagram publishes through Rizamo's free plan; TikTok and X are
+            manual exports that you post yourself. The native options below need your own developer
+            app for each platform (see docs/PUBLISHING.md). Secrets are
             stored encrypted for this Windows user (DPAPI) and never shown again; leave a
             secret field empty to keep the saved one. Register the redirect address shown for
-            each platform in its developer console.
+            each platform in its developer console. Instagram Unified Login (new Meta apps)
+            needs an HTTPS redirect URL, so you paste the address you land on after signing in.
           </p>
           <div id="publishing-accounts" class="publishing-accounts" aria-live="polite"></div>
         </section>
@@ -1442,7 +1445,8 @@
             <span>S3-compatible storage</span>
           </div>
           <p class="section-intro">
-            Instagram fetches the video from a public HTTPS link. Chopify uploads only the
+            Only for Instagram Login (older Meta apps); Unified Login uploads Reels straight
+            to Meta. With Instagram Login, Instagram fetches the video from a public HTTPS link. Chopify uploads only the
             clip you publish to <strong>your</strong> S3-compatible bucket (AWS S3, Cloudflare
             R2, Backblaze B2…) under a random name, gives Instagram a time-limited signed link
             and deletes the copy after Instagram has processed it (at the latest after 24&nbsp;h).

@@ -129,7 +129,7 @@ def clip_uploads(path, project_id, entries):
     """{clip name: best upload entry} for this project's final clips."""
     by_clip = {}
     rank = {"uploaded": 3, "uploading": 2, "queued": 2, "quota_wait": 2,
-            "failed": 1, "draft": 0, "cancelled": -1}
+            "needs_attention": 2, "failed": 1, "draft": 0, "cancelled": -1}
     for entry in entries:
         if entry.get("project_id") != project_id:
             continue
@@ -146,7 +146,7 @@ def clip_uploads(path, project_id, entries):
     return by_clip
 
 
-ACTIVE_UPLOAD = {"queued", "uploading", "quota_wait"}
+ACTIVE_UPLOAD = {"queued", "uploading", "quota_wait", "needs_attention"}
 
 
 def plan(path, state, entries, busy=False, probe=None, require_verified=True):

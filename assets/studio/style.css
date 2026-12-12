@@ -1248,6 +1248,8 @@ legend {
 .status-recording,
 .share-chip.share-preparing,
 .share-chip.share-processing,
+.share-chip.share-queued,
+.share-chip.share-retry_scheduled,
 .upload-queued,
 .job-queued {
   color: var(--warning);
@@ -1310,8 +1312,10 @@ legend {
 .status-interrupted,
 .share-chip.share-failed,
 .share-chip.share-needs_attention,
+.share-chip.share-stalled,
 .share-chip.share-conn-not_eligible,
 .upload-failed,
+.upload-needs_attention,
 .job-failed,
 .req-chip.requires_clarification,
 .req-chip.hard {

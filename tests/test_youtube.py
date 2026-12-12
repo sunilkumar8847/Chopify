@@ -57,6 +57,33 @@ class FakeGoogle:
         self.chunk_failures = []          # statuses to return for the next PUTs
         self.raise_on_put = 0             # OSError for the next N chunk PUTs
         self.expire_sessions = False
+        self.videos = {}                  # what the channel really holds
+        self.processing = False           # YouTube is still working on every video
+
+    def _accept(self, url):
+        """YouTube has every byte: the video exists, whether or not we hear so."""
+        session, ident = self.sessions[url], "vid-" + url.rsplit("/", 1)[1]
+        session["done"] = True
+        self.videos[ident] = {"title": session["meta"]["snippet"]["title"],
+                              "size": session["size"], "at": self.clock(),
+                              "privacy": session["meta"]["status"]["privacyStatus"]}
+        return json.dumps({"id": ident, "status": {"uploadStatus": "uploaded"}}).encode()
+
+    def _list_videos(self, query):
+        items = []
+        for ident in query["id"][0].split(","):
+            video = self.videos.get(ident)
+            if video:
+                published = datetime.fromtimestamp(video["at"], timezone.utc)
+                items.append({
+                    "id": ident,
+                    "snippet": {"title": video["title"], "channelId": video.get("owner", "UC123"),
+                                "publishedAt": published.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                    "status": {"uploadStatus": "uploaded" if self.processing else
+                               video.get("status", "processed"), "privacyStatus": video["privacy"],
+                               **video.get("extra", {})},
+                    "fileDetails": {"fileSize": str(video["size"])}})
+        return 200, {}, json.dumps({"items": items}).encode()
 
     def _token(self):
         self.access = "ya29." + base64.b16encode(str(self.clock()).encode()).decode()
@@ -95,7 +122,18 @@ class FakeGoogle:
             if not self._authed(headers):
                 return 401, {}, b'{"error": {"code": 401}}'
             return 200, {}, json.dumps({"items": [
-                {"id": "UC123", "snippet": {"title": "My Channel"}}]}).encode()
+                {"id": "UC123", "snippet": {"title": "My Channel"},
+                 "contentDetails": {"relatedPlaylists": {"uploads": "UU123"}}}]}).encode()
+        if url.startswith((f"{API}/videos?", f"{API}/playlistItems?")):
+            if not self._authed(headers):
+                return 401, {}, b""
+            query = parse_qs(urlsplit(url).query)
+            if "/videos?" in url:
+                return self._list_videos(query)
+            assert query["playlistId"] == ["UU123"]
+            newest = sorted(self.videos, key=lambda i: -self.videos[i]["at"])[:50]
+            return 200, {}, json.dumps({"items": [
+                {"contentDetails": {"videoId": i}} for i in newest]}).encode()
         if url.startswith(UPLOAD_URI) and method == "POST":
             if not self._authed(headers):
                 return 401, {}, b""
@@ -117,8 +155,7 @@ class FakeGoogle:
             content_range = headers["Content-Range"]
             if content_range.startswith("bytes */"):
                 if session["done"]:
-                    return 200, {}, json.dumps({"id": "vid-" + url[-1],
-                                                "status": {"uploadStatus": "uploaded"}}).encode()
+                    return 200, {}, self._accept(url)
                 got = len(session["data"])
                 return 308, ({"range": f"bytes=0-{got - 1}"} if got else {}), b""
             if self.raise_on_put:
@@ -130,9 +167,7 @@ class FakeGoogle:
             assert start == len(session["data"]), "chunk must continue where YouTube stopped"
             session["data"] += body
             if len(session["data"]) >= session["size"]:
-                session["done"] = True
-                return 201, {}, json.dumps({"id": "vid-" + url[-1],
-                                            "status": {"uploadStatus": "uploaded"}}).encode()
+                return 201, {}, self._accept(url)
             return 308, {"range": f"bytes=0-{len(session['data']) - 1}"}, b""
         raise AssertionError(f"unexpected request {method} {url}")
 
@@ -675,7 +710,7 @@ def test_expired_session_starts_a_fresh_one(connected, google, clock, tmp_path):
     queue = queue_for(connected, clock)
     entry = approved(queue, tmp_path)
     queue._mutate(entry["id"], lambda e: e.update(
-        state="uploading", session="https://upload.example/session/9"))
+        state="uploading", session="https://upload.example/session/9", final_sent=False))
     google.sessions["https://upload.example/session/9"] = {"size": 1, "data": b"", "meta": {},
                                                            "done": False}
     google.expire_sessions = True

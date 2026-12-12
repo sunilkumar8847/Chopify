@@ -102,7 +102,7 @@ def test_settings_show_one_section_at_a_time_with_deep_links(browser, studio):
     # a deep link opens that section directly
     open_studio(browser, studio, "#settings/settings-publishing")
     browser.wait(f"{visible}.join() === 'settings-publishing'")
-    browser.wait("document.querySelectorAll('[data-pub]').length === 3", timeout=15)
+    browser.wait("document.querySelectorAll('[data-pub]').length === 4", timeout=15)  # Rizamo + 3
     # the Share & Export link goes straight to the publishing accounts
     pid, path, clip = make_clip(studio.app)
     browser.evaluate(f"showShare('{pid}')")

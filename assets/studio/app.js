@@ -1965,8 +1965,44 @@ const UPLOAD_LABELS = {
   uploaded: "Uploaded",
   quota_wait: "Waiting for YouTube quota",
   failed: "Upload failed",
+  needs_attention: "Needs attention",
   cancelled: "Withdrawn",
 };
+// The server derives the label from the saved state ("Retry scheduled",
+// "Processing on YouTube"...); drafts and approvals keep their longer text.
+const uploadLabel = (u) =>
+  ["draft", "queued"].includes(u.state) ? UPLOAD_LABELS[u.state] : u.label || UPLOAD_LABELS[u.state] || u.state;
+// Where an upload is, from the saved queue: never a guess that it is moving.
+function uploadFacts(u) {
+  const mb = (bytes) => (bytes / 1048576).toFixed(1);
+  const facts = [];
+  if (u.bytes_sent && u.status !== "published" && u.status !== "processing")
+    facts.push(`${Math.floor((100 * u.bytes_sent) / u.size)}% (${mb(u.bytes_sent)} of ${mb(u.size)} MB)`);
+  if (u.last_progress_at && u.upload_state !== "uploaded") facts.push(`last progress ${relTime(u.last_progress_at)}`);
+  if (u.attempts > 1) facts.push(`attempt ${u.attempts}`);
+  if (u.next_attempt) facts.push(`next try ${formatReset(u.next_attempt)}`);
+  if (u.visibility) facts.push(`visible as ${u.visibility}${u.privacy && u.privacy !== u.visibility ? ` (you chose ${u.privacy})` : ""}`);
+  else if (u.upload_state === "uploaded") facts.push("visibility not confirmed by YouTube yet");
+  else if (u.privacy) facts.push(`will be ${u.privacy}`);
+  return facts.join(" · ");
+}
+// Continue the same upload. One that may already be on YouTube is only sent
+// again after the user looked; returns null when they cancel.
+async function retryUpload(id, uploadState) {
+  const body = {};
+  if (uploadState === "needs_attention") {
+    const link = await askDialog({ title: "Is this video on your channel?",
+      body: "Open YouTube Studio → Content and look for it. If it is there, paste its link. If it is not there, leave the field empty.",
+      confirmText: "Continue", input: { label: "Link of the video (empty if it is not there)" } });
+    if (link === null) return null;
+    if (link) return api(`/api/uploads/${id}/resolve`, { url: link });
+    if (!(await askDialog({ title: "Upload it again?",
+      body: "Only if the video is NOT on your channel, or it will be there twice. Chopify looks at the channel once more first.",
+      confirmText: "It is not there: upload again", danger: true }))) return null;
+    body.confirm_absent = true;
+  }
+  return api(`/api/uploads/${id}/retry`, body);
+}
 state.youtube = null;
 state.publishEntry = null;
 
@@ -1979,8 +2015,8 @@ function publishControl(name) {
   const entry = uploadFor(name);
   const status = entry
     ? `<span class="upload-chip upload-${entry.state}">${escapeHTML(
-        UPLOAD_LABELS[entry.state] || entry.state,
-      )}${entry.state === "uploading" ? ` ${Math.round((entry.progress || 0) * 100)}%` : ""}</span>`
+        uploadLabel(entry),
+      )}${entry.stage === "uploading" ? ` ${Math.round((entry.progress || 0) * 100)}%` : ""}</span>`
     : "";
   const link =
     entry?.url && entry.state === "uploaded"
@@ -2095,13 +2131,13 @@ function fillPublishForm(entry) {
 }
 function showPublishState(entry) {
   state.publishEntry = entry;
-  const locked = ["queued", "uploading", "uploaded"].includes(entry.state);
+  const locked = ["queued", "uploading", "uploaded", "needs_attention"].includes(entry.state);
   for (const el of $("#publish-form").elements)
     if (el.tagName !== "BUTTON") el.disabled = locked;
-  let text = UPLOAD_LABELS[entry.state] || entry.state;
+  let text = uploadLabel(entry);
   if (entry.error) text += `: ${entry.error}`;
   if (entry.state === "uploaded") text += ` → ${entry.url}`;
-  if (entry.next_attempt && ["quota_wait", "failed"].includes(entry.state))
+  if (entry.next_attempt)
     text += ` (next try ${formatReset(entry.next_attempt)})`;
   $("#publish-state").textContent = text;
   const bar = $("#publish-progress");
@@ -2110,7 +2146,8 @@ function showPublishState(entry) {
   $("#publish-approve").hidden = locked;
   $("#publish-regenerate").hidden = locked;
   $("#publish-save").hidden = locked;
-  $("#publish-retry").hidden = !["failed", "quota_wait"].includes(entry.state);
+  $("#publish-retry").hidden =
+    !["failed", "quota_wait", "needs_attention"].includes(entry.state) && !(entry.state === "queued" && entry.next_attempt);
   $("#publish-cancel").hidden = !["draft", "queued", "failed", "quota_wait"].includes(entry.state);
 }
 // The one YouTube upload dialog, from a project's clips or from Share & Export.
@@ -2183,7 +2220,9 @@ $("#publish-approve").addEventListener(
 $("#publish-retry").addEventListener(
   "click",
   safe(async () => {
-    showPublishState(await api(`/api/uploads/${state.publishEntry.id}/retry`, {}));
+    const entry = await retryUpload(state.publishEntry.id, state.publishEntry.state);
+    if (!entry) return;
+    showPublishState(entry);
     await loadYouTube();
   }),
 );
@@ -2297,7 +2336,7 @@ function renderOverview(data) {
     ? active
         .map(
           (u) =>
-            `<li><span class="upload-chip upload-${escapeHTML(u.state)}">${escapeHTML(UPLOAD_LABELS[u.state] || u.state)}${u.state === "uploading" ? ` ${Math.round((u.progress || 0) * 100)}%` : ""}</span> <span>${escapeHTML(u.metadata?.title || u.name)}</span>${u.error ? `<small class="dash-error">${escapeHTML(u.error)}</small>` : ""}<button type="button" class="link" data-dash-open="${escapeHTML(u.project_id)}">Open</button></li>`,
+            `<li><span class="upload-chip upload-${escapeHTML(u.state)}">${escapeHTML(uploadLabel(u))}${u.stage === "uploading" ? ` ${Math.round((u.progress || 0) * 100)}%` : ""}</span> <span>${escapeHTML(u.metadata?.title || u.name)}</span>${u.error ? `<small class="dash-error">${escapeHTML(u.error)}</small>` : ""}<button type="button" class="link" data-dash-open="${escapeHTML(u.project_id)}">Open</button></li>`,
         )
         .join("")
     : `<li class="muted">No approved uploads waiting.</li>`;
@@ -3231,13 +3270,13 @@ $("#autopublish-open").addEventListener(
     if (event.currentTarget.dataset.on) {
       const ok = await askDialog({
         title: "Turn off auto-publish?",
-        body: "Clips queued by it that have not started uploading go back to draft. Videos already on YouTube are not changed.",
+        body: "Waiting clips, also those waiting for a retry, go back to draft and need your approval. An upload that is running finishes, but is not retried. Clips YouTube may already have are only looked for. Videos on YouTube are not changed.",
         confirmText: "Turn off",
         danger: true,
       });
       if (!ok) return;
       const result = await api(`/api/projects/${state.id}/consent-revoke`, {});
-      notice(`Auto-publish turned off. ${result.withdrawn} queued upload(s) withdrawn.`);
+      notice(`Auto-publish turned off. ${result.withdrawn} waiting upload(s) withdrawn.${result.checking ? ` ${result.checking} may already be on YouTube or be uploading: Chopify only checks them.` : ""}`);
       return loadConsent();
     }
     if (!data.channel) throw new Error("Connect your YouTube channel first (Publish > Connect).");
@@ -4607,8 +4646,8 @@ async function productionClickLater(event) {
 }
 
 /* Phase 15: publishing (existing YouTube queue / manual export) and tracking. */
-const PUB_STATE = { queued: "Queued", uploading: "Uploading", uploaded: "Published on YouTube",
-  failed: "Upload failed", quota_wait: "Waiting for YouTube quota", cancelled: "Cancelled", draft: "Draft",
+const PUB_STATE = { queued: "Queued", uploading: "Uploading", uploaded: "Uploaded to YouTube",
+  failed: "Upload failed", needs_attention: "Needs attention", quota_wait: "Waiting for YouTube quota", cancelled: "Cancelled", draft: "Draft",
   ready_for_manual_upload: "Ready for manual upload", published: "Published (recorded manually)" };
 const SUB_LABEL = { not_started: "Not submitted", pending: "Submission pending", submitted: "Submitted to the campaign" };
 function publishHTML(data, p, clip) {
@@ -4622,9 +4661,9 @@ function publishHTML(data, p, clip) {
   const meta = t.metadata;
   const platforms = data.publishing.platforms;
   const yt = t.publications.find((x) => x.platform === "youtube" && x.mode === "api");
-  const locked = yt && ["queued", "uploading", "uploaded"].includes(yt.state);
+  const locked = yt && ["queued", "uploading", "uploaded", "needs_attention"].includes(yt.state);
   const pubs = t.publications.map((x) => `<li><strong>${escapeHTML(platforms[x.platform])}</strong>
-      (${x.mode === "api" ? "uploaded by Chopify" : "manual"}): ${escapeHTML(PUB_STATE[x.state] || x.state)}
+      (${x.mode === "api" ? "uploaded by Chopify" : "manual"}): ${escapeHTML((x.state === "uploaded" && x.label) || PUB_STATE[x.state] || x.state)}
       ${x.state === "uploading" && x.progress != null ? ` ${Math.round(x.progress * 100)}%` : ""}
       ${x.url ? ` · <a href="${escapeHTML(x.url)}" target="_blank" rel="noopener">${escapeHTML(x.url)}</a> <button type="button" data-copy="${escapeHTML(x.url)}">Copy URL</button>` : ""}
       ${x.published_at ? ` · ${new Date(x.published_at * 1000).toLocaleString()}` : ""}
@@ -4635,7 +4674,7 @@ function publishHTML(data, p, clip) {
     ? `<label>Visibility<select data-pub-privacy="${escapeHTML(key)}">${data.publishing.privacy.map((v) => `<option value="${v}" ${v === meta.privacy ? "selected" : ""}>${v}</option>`).join("")}</select></label>
        <button type="button" class="primary" data-pub-youtube="${escapeHTML(key)}" ${locked ? "disabled" : ""}>Publish to YouTube…</button>
        ${yt && ["queued", "quota_wait", "failed"].includes(yt.state) ? `<button type="button" data-pub-cancel="${escapeHTML(key)}">Cancel upload</button>` : ""}
-       ${yt && ["failed", "quota_wait"].includes(yt.state) ? `<button type="button" data-pub-retry="${escapeHTML(key)}">Retry</button>` : ""}
+       ${yt && ["failed", "quota_wait", "needs_attention"].includes(yt.state) ? `<button type="button" data-pub-retry="${escapeHTML(key)}">${yt.state === "needs_attention" ? "Check again" : "Retry"}</button>` : ""}
        <span class="hint">Channel: ${escapeHTML(data.youtube.channel?.title || "connected")}. Scheduling is not supported by Chopify's YouTube integration; uploads start now (as ${escapeHTML(meta.privacy)}).</span>`
     : `<p class="req-banner">YouTube is not connected${data.youtube.client_configured ? "" : " (no OAuth client file yet)"}. Open a project's YouTube panel to connect your channel; nothing is uploaded until then.${data.youtube.error ? ` ${escapeHTML(data.youtube.error)}` : ""}</p>`)
     : `<button type="button" data-pub-export="${escapeHTML(key)}">Prepare ${escapeHTML(platforms[platform])} export package</button>
@@ -4678,7 +4717,7 @@ function publishHTML(data, p, clip) {
 function renderHistoryPanel(data) {
   const rows = data.history.map((h) => {
     const s = h.stage;
-    const pub = s.published.map((x) => `<a href="${escapeHTML(x.url)}" target="_blank" rel="noopener">${escapeHTML(data.publishing.platforms[x.platform])}</a>`).join(", ");
+    const pub = s.published.map((x) => `<a href="${escapeHTML(x.url)}" target="_blank" rel="noopener">${escapeHTML(data.publishing.platforms[x.platform])}</a>${x.label ? ` (${escapeHTML(x.label)})` : ""}`).join(", ");
     return `<tr><td>${escapeHTML(h.title || h.clip)}${h.clip_exists ? "" : ' <span class="error">(file missing)</span>'}</td>
       <td>${s.render_completed ? "✓" : "-"}</td><td>${escapeHTML(s.compliance || "-")}${s.compliance_stale ? " (out of date)" : ""}</td>
       <td>${pub || (s.publication_pending ? "pending" : s.publication_failed ? "failed" : "-")}</td>
@@ -4768,7 +4807,8 @@ async function productionClickPublish(event) {
 const productionBusyCompliance = productionBusy;
 productionBusy = function (data) {
   return productionBusyCompliance(data) || data.projects.some((p) => p.clips.some((c) =>
-    (c.tracking?.publications || []).some((x) => ["queued", "uploading"].includes(x.state))));
+    (c.tracking?.publications || []).some((x) => ["queued", "uploading"].includes(x.state) ||
+      (x.status === "processing" && x.published_at > Date.now() / 1000 - 3600))));   // until YouTube confirms it
 };
 
 // ---- streamer / gameplay layout settings
@@ -4889,7 +4929,7 @@ const SHARE_ICONS = {
   x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 16M20 4L4 20" stroke="#eef0e9" stroke-width="2.4" stroke-linecap="round"/></svg>',
 };
 const SHARE_ORDER = ["youtube", "instagram", "tiktok", "x"];
-const ACTIVE_JOB = ["ready", "uploading", "processing", "rate_limited"];
+const ACTIVE_JOB = ["ready", "queued", "uploading", "processing", "rate_limited"];
 function shareIcon(platform) {
   return `<span class="share-icon">${SHARE_ICONS[platform] || ""}</span>`;
 }
@@ -4975,6 +5015,8 @@ function connectionOf(platform) {
 }
 function modeText(platform, conn) {
   if (!conn) return "";
+  if (conn.provider === "rizamo") return "Through Rizamo (free plan) · Rizamo confirms the post";
+  if (conn.provider === "manual") return "Manual export only: Chopify prepares the package, you post it yourself";
   if (platform === "youtube") return "Direct upload · existing upload queue";
   if (platform === "tiktok")
     return conn.mode === "direct" ? "Direct Post (audited app)" : "Draft upload · you post it in TikTok";
@@ -5098,7 +5140,7 @@ function renderShareDestinations() {
     const on = shareState.platforms.has(p);
     const account = conn?.account?.name ? `<span class="share-account">@${escapeHTML(String(conn.account.name).replace(/^@/, ""))}</span>` : "";
     const why = conn && conn.state !== "connected" ? `<small class="share-why">${escapeHTML(conn.reason || "")}</small>` : `<small>${escapeHTML(modeText(p, conn))}</small>`;
-    return `<button type="button" class="share-dest${on ? " selected" : ""}" aria-pressed="${on}" data-share-dest="${p}">${shareIcon(p)}<span class="share-dest-text"><strong>${escapeHTML(info.name)} ${account}</strong>${conn ? shareChip(`conn-${conn.state}`, conn.label) : ""}${why}</span><span class="share-check" aria-hidden="true">${on ? "✓" : ""}</span></button>`;
+    return `<button type="button" class="share-dest${on ? " selected" : ""}" aria-pressed="${on}" data-share-dest="${p}">${shareIcon(p)}<span class="share-dest-text"><strong>${escapeHTML(info.name)} ${account}</strong>${conn ? shareChip(`conn-${conn.state}`, conn.label) : ""}<small class="share-provider">${escapeHTML(p === "youtube" ? "YouTube (your channel)" : conn?.provider_name || "")}</small>${why}</span><span class="share-check" aria-hidden="true">${on ? "✓" : ""}</span></button>`;
   }).join("");
   if (shareState.destMarkup !== markup) {
     $("#share-destinations").innerHTML = markup;
@@ -5155,13 +5197,19 @@ function renderPlatformSettings(reset = false) {
       extra = `<div class="pair"><label>Privacy<select data-popt="youtube.privacy"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label><label class="check"><input type="checkbox" data-popt="youtube.made_for_kids"> Made for kids</label></div>`;
     if (p === "instagram")
       extra = `<label class="check"><input type="checkbox" data-popt="instagram.share_to_feed" checked> Also show the Reel in the feed</label>`;
+    if (p === "tiktok" && tk?.provider === "rizamo" && tk?.can_publish && shareState.tiktokMode !== "direct") {
+      // Through Rizamo TikTok always posts with the creator's own choices.
+      shareState.tiktokMode = "direct";
+      setTimeout(() => loadCreatorInfo(), 0);
+    }
     if (p === "tiktok") {
       const direct = tk?.direct_post?.enabled;
+      const viaRizamo = tk?.provider === "rizamo";
       extra = `<fieldset class="tiktok-mode"><legend>How to send it</legend><label class="check"><input type="radio" name="tiktok-mode" value="draft" data-popt="tiktok.mode.draft" ${shareState.tiktokMode !== "direct" ? "checked" : ""}> Upload a draft to my TikTok inbox (I finish and post it in TikTok)</label><label class="check"><input type="radio" name="tiktok-mode" value="direct" data-popt="tiktok.mode.direct" ${shareState.tiktokMode === "direct" ? "checked" : ""} ${direct ? "" : "disabled"}> Post directly${direct ? "" : " (not available: " + escapeHTML(tk?.direct_post?.reason || "") + ")"}</label></fieldset>`;
       if (direct && shareState.tiktokMode === "direct") {
         const c = shareState.creator;
         extra += c
-          ? `<p class="hint">Posting as <strong>${escapeHTML(c.creator_nickname || c.creator_username || "")}</strong></p><label>Who can see this post<select data-popt="tiktok.privacy_level" required><option value="">Choose…</option>${(c.privacy_level_options || []).map((o) => `<option value="${escapeHTML(o)}">${escapeHTML(o.replaceAll("_", " ").toLowerCase())}</option>`).join("")}</select></label><label class="check"><input type="checkbox" data-popt="tiktok.allow_comment" ${c.comment_disabled ? "disabled" : "checked"}> Allow comments</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_duet" ${c.duet_disabled ? "disabled" : ""}> Allow Duet</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_stitch" ${c.stitch_disabled ? "disabled" : ""}> Allow Stitch</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_organic"> Promotes my own brand or business</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_content"> Paid partnership (branded content)</label><label class="check"><input type="checkbox" data-popt="tiktok.consent"> ${escapeHTML(tk.consent || "")}</label>`
+          ? `<p class="hint">Posting as <strong>${escapeHTML(c.creator_nickname || c.creator_username || "")}</strong></p><label>Who can see this post<select data-popt="tiktok.privacy_level" required><option value="">Choose…</option>${(c.privacy_level_options || []).map((o) => `<option value="${escapeHTML(o)}">${escapeHTML(o.replaceAll("_", " ").toLowerCase())}</option>`).join("")}</select></label><label class="check"><input type="checkbox" data-popt="tiktok.allow_comment" ${c.comment_disabled ? "disabled" : "checked"}> Allow comments</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_duet" ${c.duet_disabled ? "disabled" : ""}> Allow Duet</label><label class="check"><input type="checkbox" data-popt="tiktok.allow_stitch" ${c.stitch_disabled ? "disabled" : ""}> Allow Stitch</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_organic"> Promotes my own brand or business</label><label class="check"><input type="checkbox" data-popt="tiktok.brand_content"> Paid partnership (branded content)</label>${viaRizamo ? `<p class="hint">${escapeHTML(tk.video_privacy || "")}</p><fieldset class="tiktok-ai"><legend>AI-generated content</legend><label class="check"><input type="radio" name="tiktok-ai" data-popt="tiktok.ai_yes"> Yes, this video is AI-generated</label><label class="check"><input type="radio" name="tiktok-ai" data-popt="tiktok.ai_no"> No</label></fieldset>` : ""}<label class="check"><input type="checkbox" data-popt="tiktok.consent"> ${escapeHTML(tk.consent || "")}</label>`
           : '<p class="hint">Loading your TikTok creator settings…</p>';
       }
     }
@@ -5258,12 +5306,30 @@ function jobBlock(job) {
     ? `<a href="${encodeURI(job.result.url)}" target="_blank" rel="noopener">Open post ↗</a>` : "";
   const id = job.result?.post_id ? `<span class="hint">ID ${escapeHTML(job.result.post_id)}</span>` : "";
   const actions = [];
-  if (["failed", "rate_limited", "needs_attention"].includes(job.state))
+  if (["failed", "rate_limited", "needs_attention"].includes(job.state) && !job.remote?.provider_failed)
     actions.push(`<button type="button" data-job-retry="${escapeHTML(job.id)}" data-job-state="${escapeHTML(job.state)}">Retry</button>`);
-  if (["ready", "rate_limited", "failed", "needs_attention"].includes(job.state))
+  if (job.state === "unknown_publication_status") {
+    actions.push(`<button type="button" data-job-retry="${escapeHTML(job.id)}" data-job-state="${escapeHTML(job.state)}">Check again</button>`);
+  }
+  if (["ready", "queued", "rate_limited", "failed", "needs_attention"].includes(job.state))
     actions.push(`<button type="button" data-job-cancel="${escapeHTML(job.id)}">Cancel</button>`);
   return `<div class="job-block"><div class="share-result-head"><span class="share-mode api">Publishing</span>${shareChip(job.state, job.label)}${link}${id}</div><p class="hint">${escapeHTML(job.detail || "")}</p>${progress}${job.error && job.state !== "published" ? `<p class="error">${escapeHTML(job.error)}</p>` : ""}${actions.length ? `<div class="share-actions">${actions.join("")}</div>` : ""}</div>`;
 }
+function uploadRetryButton(u) {
+  return u.can_retry
+    ? `<button type="button" data-upload-retry="${escapeHTML(u.upload_id)}" data-upload-state="${escapeHTML(u.upload_state)}">${u.upload_state === "needs_attention" ? "Resolve…" : u.bytes_sent ? "Resume" : "Retry"}</button>`
+    : "";
+}
+async function onUploadRetry(event) {
+  const button = event.target.closest("[data-upload-retry]");
+  if (!button) return false;
+  if (await retryUpload(button.dataset.uploadRetry, button.dataset.uploadState)) {
+    notice("Saved. The same upload continues.");
+    await refreshShare();
+  }
+  return true;
+}
+$("#share-history").addEventListener("click", safe(onUploadRetry));
 function renderShareResults() {
   const clip = currentShareClip();
   const box = $("#share-results");
@@ -5279,8 +5345,8 @@ function renderShareResults() {
     const d = preparing ? { status: "preparing", label: "Preparing" } : clip.destinations[p];
     let pkg = "";
     if (p === "youtube") {
-      if (!job && d.status !== "not_prepared")
-        pkg = `<div class="pkg-block"><div class="share-result-head"><span class="share-mode">Upload queue</span>${shareChip(d.status, d.label)}${d.url ? `<a href="${encodeURI(d.url)}" target="_blank" rel="noopener">Open on YouTube ↗</a>` : ""}</div><div class="share-actions"><button type="button" data-share-youtube="${escapeHTML(clip.name)}">Upload details…</button></div></div>`;
+      if (d.upload_id)
+        pkg = `<div class="pkg-block"><div class="share-result-head"><span class="share-mode">Upload queue</span>${shareChip(d.status, d.label)}${d.url ? `<a href="${encodeURI(d.url)}" target="_blank" rel="noopener">Open on YouTube ↗</a>` : ""}</div><p class="hint">${escapeHTML(uploadFacts(d))}</p>${d.status === "uploading" ? `<progress max="1" value="${d.progress || 0}"></progress>` : ""}${d.error ? `<p class="error">${escapeHTML(d.error)}</p>` : ""}<div class="share-actions">${uploadRetryButton(d)}<button type="button" data-share-youtube="${escapeHTML(clip.name)}">Upload details…</button></div></div>`;
     } else if (d.status !== "not_prepared" || preparing) {
       const base = `/media/${encodeURIComponent(pid)}/share/${encodeURIComponent(clip.name.slice(0, -4))}/${p}/`;
       const caption = d.files?.caption || "caption.txt";
@@ -5290,20 +5356,24 @@ function renderShareResults() {
       const warnings = (d.warnings || []).length ? `<ul class="share-warnings">${d.warnings.map((w) => `<li>${escapeHTML(w)}</li>`).join("")}</ul>` : "";
       pkg = `<div class="pkg-block"><div class="share-result-head"><span class="share-mode">Manual export package</span>${shareChip(d.status, d.label)}</div><p class="hint">${["ready", "needs_attention"].includes(d.status) ? `Files to post yourself on ${escapeHTML(info.name)}; this is not a published post.` : escapeHTML(d.note || "")}</p>${warnings}${d.status === "failed" && d.error ? `<p class="error">${escapeHTML(d.error)}</p>` : ""}${files}</div>`;
     }
-    const body = jobBlock(job) + pkg || `<p class="hint">Not published or prepared yet.</p>`;
+    // A YouTube job only follows its upload: show the upload itself.
+    const body = (p === "youtube" && d.upload_id ? "" : jobBlock(job)) + pkg || `<p class="hint">Not published or prepared yet.</p>`;
     return `<article class="share-result" data-result="${p}">${shareIcon(p)}<div class="share-result-body"><div class="share-result-head"><strong>${escapeHTML(info.name)}</strong></div>${body}</div></article>`;
   }).join("");
 }
 function renderShareHistory(items, jobs = []) {
   const spec = shareState.spec;
+  // A YouTube job and its upload are one publication: one row, from the upload.
+  const uploads = new Set(items.map((i) => i.upload_id).filter(Boolean));
+  const published = new Set(jobs.map((j) => j.remote?.upload_id).filter(Boolean));
   const rows = [
-    ...jobs.map((j) => ({ at: j.updated, platform: j.platform, title: j.options?.title || j.options?.metadata?.title || "", clip: j.clip, project_id: j.project_id, project_title: j.project_id, status: j.state, label: `${j.label} · published via API`, url: j.result?.url, error: j.state === "published" ? null : j.error })),
-    ...items.map((i) => ({ ...i, label: i.platform === "youtube" ? i.label : `${i.label} · export package` })),
+    ...jobs.filter((j) => !uploads.has(j.remote?.upload_id)).map((j) => ({ method: "Published through Chopify (API)", at: j.updated, platform: j.platform, title: j.options?.title || j.options?.metadata?.title || "", clip: j.clip, project_id: j.project_id, project_title: j.project_id, status: j.state, label: j.label, url: j.result?.url, error: j.state === "published" ? null : j.error })),
+    ...items.map((i) => ({ ...i, method: i.platform !== "youtube" ? "Export package" : published.has(i.upload_id) ? "Share & Export · YouTube API upload" : "Project upload queue · YouTube API upload" })),
   ].sort((a, b) => (b.at || 0) - (a.at || 0));
   $("#share-history-count").textContent = `${rows.length} ITEM${rows.length === 1 ? "" : "S"}`;
   $("#share-history").innerHTML = rows.length
     ? rows
-        .map((i) => `<tr><td>${escapeHTML(relTime(i.at))}</td><td class="share-history-dest">${shareIcon(i.platform)} ${escapeHTML(spec?.platforms[i.platform]?.name || i.platform)}</td><td>${escapeHTML(i.title || i.clip || "")}<small class="muted">${escapeHTML(i.clip || "")}</small></td><td><button type="button" class="link" data-dash-open="${escapeHTML(i.project_id || "")}">${escapeHTML(i.project_title || i.project_id || "")}</button></td><td>${shareChip(i.status, i.label)}${i.url ? ` <a href="${encodeURI(i.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}${i.error ? `<small class="dash-error">${escapeHTML(i.error)}</small>` : ""}</td></tr>`)
+        .map((i) => `<tr><td>${escapeHTML(relTime(i.at))}</td><td class="share-history-dest">${shareIcon(i.platform)} ${escapeHTML(spec?.platforms[i.platform]?.name || i.platform)}</td><td>${escapeHTML(i.title || i.clip || "")}<small class="muted">${escapeHTML(i.clip || "")}</small></td><td><button type="button" class="link" data-dash-open="${escapeHTML(i.project_id || "")}">${escapeHTML(i.project_title || i.project_id || "")}</button></td><td>${shareChip(i.status, i.label)}${i.url ? ` <a href="${encodeURI(i.url)}" target="_blank" rel="noopener">Open ↗</a>` : ""} ${uploadRetryButton(i)}${i.upload_id ? `<small class="muted">${escapeHTML(uploadFacts(i))}</small>` : ""}<small class="muted">${escapeHTML(i.method)}</small>${i.error ? `<small class="dash-error">${escapeHTML(i.error)}</small>` : ""}</td></tr>`)
         .join("")
     : '<tr><td colspan="5" class="muted">Nothing shared yet.</td></tr>';
 }
@@ -5327,7 +5397,8 @@ function destinations() {
       mode: "direct", title: body, privacy_level: readOption("tiktok.privacy_level") || "",
       disable_comment: !readOption("tiktok.allow_comment"), disable_duet: !readOption("tiktok.allow_duet"),
       disable_stitch: !readOption("tiktok.allow_stitch"), brand_organic: !!readOption("tiktok.brand_organic"),
-      brand_content: !!readOption("tiktok.brand_content"), consent: !!readOption("tiktok.consent") }
+      brand_content: !!readOption("tiktok.brand_content"), consent: !!readOption("tiktok.consent"),
+      ai_generated: readOption("tiktok.ai_yes") ? true : readOption("tiktok.ai_no") ? false : null }
       : { mode: "draft", title: text.title } };
   });
 }
@@ -5336,7 +5407,8 @@ async function publishFlow() {
   const dests = destinations();
   if (!clip || !dests.length) return;
   $("#share-error").hidden = true;
-  const checks = await api("/api/publishing/preflight", { project_id: shareState.project, clip: clip.name, destinations: dests });
+  const review = await api("/api/publishing/review", { project_id: shareState.project, clip: clip.name, destinations: dests });
+  const checks = review.checks || {};
   const rows = dests.map((d) => {
     const conn = connectionOf(d.platform);
     const problems = checks[d.platform] || [];
@@ -5344,9 +5416,9 @@ async function publishFlow() {
     const preview = d.platform === "youtube" ? `${d.options.metadata.title}\n\n${d.options.metadata.description}` : d.options.caption ?? d.options.text ?? d.options.title ?? "";
     const settings = d.platform === "youtube" ? `Privacy: ${d.options.metadata.privacy}${d.options.metadata.made_for_kids ? " · made for kids" : ""}`
       : d.platform === "instagram" ? `Reel${d.options.share_to_feed ? " · also in the feed" : ""}`
-        : d.platform === "tiktok" ? (d.options.mode === "direct" ? `Direct Post · ${d.options.privacy_level || "privacy not chosen"}` : "Draft to your TikTok inbox: you finish and post it in TikTok")
+        : d.platform === "tiktok" ? (d.options.mode === "direct" ? `${conn?.provider === "rizamo" ? "Posts publicly through Rizamo" : "Direct Post"} · ${d.options.privacy_level || "privacy not chosen"}${d.options.ai_generated === true ? " · AI-generated" : ""}` : "Draft to your TikTok inbox: you finish and post it in TikTok")
           : `Charged to your X developer account: about $${conn?.cost?.post_usd ?? "0.015"}`;
-    return `<section class="review-item${problems.length ? " blocked" : ""}">${shareIcon(d.platform)}<div><h3>${escapeHTML(name)} <span class="share-account">${escapeHTML(conn?.account?.name ? "@" + String(conn.account.name).replace(/^@/, "") : "")}</span></h3><p class="hint">${escapeHTML(modeText(d.platform, conn))} · ${escapeHTML(settings)}</p><pre class="review-text">${escapeHTML(preview)}</pre>${problems.length ? `<ul class="share-warnings">${problems.map((x) => `<li>${escapeHTML(x)}</li>`).join("")}</ul><p class="hint">Skipped: fix this first.</p>` : ""}</div></section>`;
+    return `<section class="review-item${problems.length ? " blocked" : ""}">${shareIcon(d.platform)}<div><h3>${escapeHTML(name)} <span class="share-account">${escapeHTML(review.accounts?.[d.platform]?.name ? "@" + String(review.accounts[d.platform].name).replace(/^@/, "") : "")}</span></h3><p class="hint">${escapeHTML(modeText(d.platform, conn))} · ${escapeHTML(settings)}</p><pre class="review-text">${escapeHTML(preview)}</pre>${problems.length ? `<ul class="share-warnings">${problems.map((x) => `<li>${escapeHTML(x)}</li>`).join("")}</ul><p class="hint">Skipped: fix this first.</p>` : ""}</div></section>`;
   });
   const ready = dests.filter((d) => !(checks[d.platform] || []).length);
   $("#publish-review-clip").textContent = `${clip.title} · ${clip.name}`;
@@ -5363,7 +5435,7 @@ async function publishFlow() {
   shareState.busy = true;
   updateShareSummary();
   try {
-    const result = await api("/api/publishing/publish", { project_id: shareState.project, clip: clip.name, destinations: ready, confirm: true }, { timeout: 120000 });
+    const result = await api("/api/publishing/publish", { project_id: shareState.project, clip: clip.name, destinations: ready, review_token: review.review_token, confirm: true }, { timeout: 120000 });
     const lines = Object.entries(result.results).map(([p, r]) => `${shareState.spec.platforms[p].name}: ${r.queued ? "started" : r.duplicate ? "already published or in progress (not sent again)" : (r.problems || []).join(" ")}`);
     notice(lines.join(" · "));
   } catch (error) {
@@ -5488,6 +5560,7 @@ $("#share-results").addEventListener(
       });
       return notice("Package folder opened.");
     }
+    if (await onUploadRetry(event)) return;
     const retry = event.target.closest("[data-job-retry]");
     if (retry) {
       let checked = false;
@@ -5498,7 +5571,7 @@ $("#share-results").addEventListener(
         if (!checked) return;
       }
       await api(`/api/publishing/jobs/${retry.dataset.jobRetry}/retry`, { confirm_checked: checked === true });
-      notice("Queued again.");
+      notice(retry.dataset.jobState === "unknown_publication_status" ? "Checking the post in Rizamo." : "Queued again.");
       return refreshShare();
     }
     const cancel = event.target.closest("[data-job-cancel]");
@@ -5518,28 +5591,66 @@ setInterval(() => {
 // ---------------------------------------------- Settings: publishing accounts
 const PUB_FIELDS = {
   instagram: [["app_id", "Instagram App ID", false], ["app_secret", "Instagram App secret", true]],
+  instagram_unified: [["app_id", "Meta App ID", false], ["app_secret", "Meta App secret", true],
+    ["config_id", "Configuration ID (Facebook Login for Business)", false],
+    ["redirect_url", "HTTPS redirect URL (saved in the configuration)", false]],
   tiktok: [["client_key", "Client key", false], ["client_secret", "Client secret", true]],
   x: [["client_id", "OAuth 2.0 Client ID", false], ["client_secret", "Client secret (confidential clients only)", true]],
 };
+// Rizamo (free plan: 2 accounts) and the publishing route of each platform.
+const RZ_NETWORKS = { instagram: "Instagram", tiktok: "TikTok" };
+function renderRizamoSettings(pub) {
+  const rz = pub.rizamo || {};
+  const routes = pub.routes || {};
+  const accounts = Object.entries(RZ_NETWORKS).map(([n, name]) => {
+    const a = rz.accounts?.[n];
+    const full = (rz.account_count || 0) >= (rz.max_accounts || 2);
+    if (n === "tiktok") return `<li>${shareIcon(n)} <strong>${name}</strong> ${a ? `@${escapeHTML(a.handle || a.name || a.id)} · counts toward the 2 free accounts, never published to <button type="button" class="danger" data-rz-remove="${escapeHTML(a.id)}">Disconnect</button>` : "manual export only (not connected through Rizamo)"}</li>`;
+    return `<li>${shareIcon(n)} <strong>${name}</strong> ${a ? `@${escapeHTML(a.handle || a.name || a.id)} · ${escapeHTML(a.status || "")}${a.billing && a.billing !== "active" ? ` · billing: ${escapeHTML(a.billing)}` : ""} <button type="button" class="danger" data-rz-remove="${escapeHTML(a.id)}">Disconnect</button>${a.status !== "connected" ? ` <button type="button" data-rz-connect="${n}">Reconnect</button>` : ""}` : `not connected <button type="button" class="primary" data-rz-connect="${n}" ${!rz.configured || full ? "disabled" : ""}>Connect ${name}</button>`}</li>`;
+  }).join("");
+  const others = (rz.others || []).length ? `<p class="error">Other accounts in this Rizamo team: ${escapeHTML(rz.others.map((o) => `${o.network} @${o.handle || ""}`).join(", "))}. They count toward the 2 free accounts.</p>` : "";
+  const plan = rz.configured ? (rz.free_plan ? `Free plan: ${rz.account_count || 0} of ${rz.max_accounts || 2} free accounts used.` : `<span class="error">${escapeHTML(rz.cost_problem || "Not on the free plan.")}</span>`) : "Add your API key to start.";
+  const profiles = (rz.profiles || []).length > 1 ? `<label>Rizamo profile<select name="profile_id">${rz.profiles.map((p) => `<option value="${escapeHTML(p.id)}" ${p.id === rz.profile_id ? "selected" : ""}>${escapeHTML(p.name || p.id)}</option>`).join("")}</select></label>` : "";
+  const route = (p, choices, nativeOff = false) => `<label>${escapeHTML(p === "x" ? "X" : p[0].toUpperCase() + p.slice(1))}<select data-route="${p}">${choices.map(([v, label]) => `<option value="${v}" ${routes[p] === v ? "selected" : ""} ${v === "native" && ((p === "x" && routes.zero_cost) || nativeOff) ? "disabled" : ""}>${label}</option>`).join("")}</select></label>`;
+  return `<article class="pub-account" data-pub="rizamo"><div class="share-result-head"><strong>Rizamo</strong>${shareChip(rz.configured && !rz.error ? (rz.free_plan ? "conn-connected" : "conn-not_eligible") : "conn-needs_configuration", rz.configured ? (rz.error ? "Error" : rz.free_plan ? "Free plan" : "Not free") : "Needs configuration")}</div>
+<p class="hint">Publishes Instagram Reels through Rizamo's free plan (first 2 accounts free, no card). You authorize the account in Rizamo's official connect flow; Chopify never asks for your Instagram password. TikTok stays a manual export. Chopify refuses to connect a third account, because Rizamo would charge for it.</p>
+<p class="hint">${plan}${rz.checked_at ? ` · checked ${escapeHTML(relTime(rz.checked_at))}` : ""}</p>${rz.error ? `<p class="error">${escapeHTML(rz.error)}</p>` : ""}
+<form data-rz-form autocomplete="off"><label>API key<input name="api_key" type="password" autocomplete="new-password" placeholder="${escapeHTML(rz.api_key ? `saved ${rz.api_key} · leave empty to keep` : "rz_live_…")}"></label>${profiles}<div class="share-actions"><button type="submit">Save and validate</button>${rz.configured ? '<button type="button" data-rz-refresh>Refresh accounts</button><button type="button" data-pub-remove="rizamo">Forget key</button>' : ""}</div></form>
+<ul class="rz-accounts">${accounts}</ul>${others}
+<fieldset class="routes"><legend>Publishing routes</legend>${route("instagram", [["rizamo", "Rizamo (free)"], ["native", "My Meta app (official API)"]])}${route("tiktok", [["manual", "Manual export (default)"], ["native", "My TikTok app (inbox draft, disabled)"]], !pub.route_rules?.tiktok_native)}${route("x", [["manual", "Manual export (free)"], ["native", "My X app (paid API credits)"]])}<label class="check"><input type="checkbox" data-route="zero_cost" ${routes.zero_cost ? "checked" : ""}> Zero-cost mode (never publish to X)</label><p class="hint">YouTube always uses your YouTube account (Settings → YouTube account).</p></fieldset></article>`.replaceAll("\n", "");
+}
 function renderPublishingSettings(pub) {
   const box = $("#publishing-accounts");
   if (!pub || box.contains(document.activeElement)) return;
-  box.innerHTML = ["instagram", "tiktok", "x"].map((p) => {
-    const c = pub.connections[p];
+  box.innerHTML = renderRizamoSettings(pub) + ["instagram", "tiktok", "x"].map((p) => {
+    const c = pub.connections[p].native || pub.connections[p];
     const app = c.app || {};
-    const fields = PUB_FIELDS[p].map(([key, label, secret]) => `<label>${escapeHTML(label)}<input name="${key}" ${secret ? 'type="password" autocomplete="new-password"' : 'autocomplete="off"'} placeholder="${escapeHTML(secret ? (app[key] ? `saved ${app[key]} · leave empty to keep` : "") : "")}" value="${secret ? "" : escapeHTML(app[key] || "")}"></label>`).join("");
+    const unified = p === "instagram" && c.login_method === "unified";
+    const method = p === "instagram" ? `<label>Login method<select name="login_method" data-pub-method><option value="unified" ${unified ? "selected" : ""}>Unified Login (Facebook Login for Business) · new Meta apps</option><option value="instagram" ${unified ? "" : "selected"}>Instagram Login · older Meta apps</option></select></label>` : "";
+    const fields = method + PUB_FIELDS[unified ? "instagram_unified" : p].map(([key, label, secret]) => `<label>${escapeHTML(label)}<input name="${key}" ${secret ? 'type="password" autocomplete="new-password"' : 'autocomplete="off"'} placeholder="${escapeHTML(secret ? (app[key] ? `saved ${app[key]} · leave empty to keep` : "") : "")}" value="${secret ? "" : escapeHTML(app[key] || "")}"></label>`).join("");
     let extra = "";
     if (p === "tiktok")
       extra = `<label class="check"><input type="checkbox" name="direct_post_audited" ${app.direct_post_audited ? "checked" : ""}> My TikTok app passed TikTok's audit for Direct Post and serves a public audience</label><p class="hint">${escapeHTML(c.direct_post?.reason || "")}</p>`;
     if (p === "x")
       extra = `<p class="hint">${escapeHTML(c.cost?.note || "")}</p><label class="check"><input type="checkbox" name="costs_acknowledged" ${app.costs_acknowledged ? "checked" : ""}> I understand X charges my developer account for each post Chopify publishes</label>`;
     const account = c.account?.name ? `<strong>@${escapeHTML(String(c.account.name).replace(/^@/, ""))}</strong>${c.account.type ? ` · ${escapeHTML(c.account.type)}` : ""}` : "No account connected";
-    const token = p === "instagram" ? `<details class="disclosure"><summary>Or paste a token from the Meta App Dashboard</summary><label>Access token<input name="ig_token" type="password" autocomplete="off"></label><button type="button" data-pub-token="instagram">Use this token</button></details>` : "";
-    return `<article class="pub-account" data-pub="${p}"><div class="share-result-head">${shareIcon(p)}<strong>${escapeHTML(c.name)}</strong>${shareChip(`conn-${c.state}`, c.label)}</div><p class="hint">${account}. ${escapeHTML(c.reason || "")}</p>${c.redirect_uri ? `<p class="hint">Redirect URI to register: <code>${escapeHTML(c.redirect_uri)}</code></p>` : ""}<form data-pub-form="${p}" autocomplete="off">${fields}${extra}<div class="share-actions"><button type="submit">Save</button><button type="button" class="primary" data-pub-connect="${p}">${c.account ? "Reconnect" : "Connect"}</button>${c.account ? `<button type="button" class="danger" data-pub-disconnect="${p}">Disconnect</button>` : ""}<button type="button" data-pub-remove="${p}">Remove app settings</button></div></form>${token}<p class="hint">Requires: ${escapeHTML((c.requires || []).join(" · "))}. Setup: ${escapeHTML(c.setup || "")}</p></article>`;
+    const via = p === "instagram" && c.account_login ? ` · via ${c.account_login === "unified" ? "Unified Login" : "Instagram Login"}` : "";
+    const choose = p === "instagram" && (c.accounts || []).length > 1 ? `<label>Instagram account to publish to<select data-pub-account>${c.accounts.map((a) => `<option value="${escapeHTML(a.id)}" ${a.id === c.account?.id ? "selected" : ""}>@${escapeHTML(String(a.name || a.id))}</option>`).join("")}</select></label>` : "";
+    const finishBox = unified ? `<details class="disclosure" open><summary>After signing in: paste the address you landed on</summary><p class="hint">Meta sends you to your HTTPS redirect URL, not to Studio. Copy the whole address from the browser's address bar (it contains <code>code=</code> and <code>state=</code>) and paste it here within 10 minutes.</p><label>Address after sign-in<input name="ig_redirect" type="password" autocomplete="off" placeholder="https://…?code=…&amp;state=…"></label><button type="button" data-pub-code="instagram">Finish connecting</button></details>` : "";
+    const token = p === "instagram" ? `${finishBox}<details class="disclosure"><summary>Or paste a token from the Meta App Dashboard</summary><p class="hint">${unified ? "Instagram &gt; API setup with Unified login &gt; Generate access tokens (your account must be an Instagram Tester)." : "Instagram &gt; API setup with Instagram business login &gt; Generate token."}</p><label>Access token<input name="ig_token" type="password" autocomplete="off"></label><button type="button" data-pub-token="instagram">Use this token</button></details>${choose}` : "";
+    const redirectHint = unified ? "Redirect URL saved in your Meta configuration (must be HTTPS; Meta does not send you back to Studio):" : "Redirect URI to register:";
+    return `<article class="pub-account" data-pub="${p}"><div class="share-result-head">${shareIcon(p)}<strong>${escapeHTML(c.name)}</strong>${shareChip(`conn-${c.state}`, c.label)}</div><p class="hint">${account}${via}. ${escapeHTML(c.reason || "")}</p>${c.approval ? `<p class="hint">Platform approval: ${escapeHTML(c.approval)}</p>` : ""}${c.redirect_uri ? `<p class="hint">${redirectHint} <code>${escapeHTML(c.redirect_uri)}</code></p>` : ""}<form data-pub-form="${p}" autocomplete="off">${fields}${extra}<div class="share-actions"><button type="submit">Save</button><button type="button" class="primary" data-pub-connect="${p}">${c.account ? "Reconnect" : "Connect"}</button>${c.account ? `<button type="button" class="danger" data-pub-disconnect="${p}">Disconnect</button>` : ""}<button type="button" data-pub-remove="${p}">Remove app settings</button></div></form>${token}<p class="hint">Requires: ${escapeHTML((c.requires || []).join(" · "))}. Setup: ${escapeHTML(c.setup || "")}</p></article>`;
   }).join("");
   const host = pub.hosting || {};
   const form = $("#hosting-form");
-  if (!form.contains(document.activeElement))
+  // Only Instagram Login (older Meta apps) needs public hosting; Unified Login
+  // uploads Reels straight to Meta. Saved hosting stays visible so it can be removed.
+  const igRoute = pub.routes?.instagram || "native";
+  const igNative = pub.connections.instagram?.native || pub.connections.instagram;
+  const needHosting = (igRoute === "native" && igNative?.needs_hosting !== false) || host.configured;
+  if (!form.contains(document.activeElement) && !needHosting)
+    form.innerHTML = `<p class="hint">${igRoute === "rizamo" ? "Not needed: Instagram publishes through Rizamo, which receives the clip directly." : "Not needed: your Instagram setup uses Unified Login, which uploads Reels straight to Meta."} Media hosting is only used with Instagram Login (older Meta apps) on the native route.</p>`;
+  else if (!form.contains(document.activeElement))
     form.innerHTML = `<div class="pair"><label>Endpoint (https)<input name="endpoint" value="${escapeHTML(host.endpoint || "")}" placeholder="https://<account>.r2.cloudflarestorage.com"></label><label>Bucket<input name="bucket" value="${escapeHTML(host.bucket || "")}"></label></div><div class="pair"><label>Region<input name="region" value="${escapeHTML(host.region || "")}" placeholder="auto or us-east-1"></label><label>Folder prefix<input name="prefix" value="${escapeHTML(host.prefix || "chopify-temp/")}"></label></div><div class="pair"><label>Access key ID<input name="access_key_id" autocomplete="off" value="${escapeHTML(host.access_key_id || "")}"></label><label>Secret access key<input name="secret_access_key" type="password" autocomplete="new-password" placeholder="${escapeHTML(host.secret_access_key ? `saved ${host.secret_access_key} · leave empty to keep` : "")}"></label></div><div class="pair"><label>Link lifetime (hours)<input name="url_hours" type="number" min="1" max="168" value="${escapeHTML(host.url_hours || 6)}"></label><label class="check"><input type="checkbox" name="virtual_host" ${host.virtual_host ? "checked" : ""}> Virtual-hosted URLs (bucket.endpoint)</label></div><p class="hint">${host.configured ? `Configured. ${host.hosted_now || 0} clip(s) hosted right now.` : "Not configured: Instagram publishing stays off."}</p><div class="share-actions"><button type="submit">Save media hosting</button>${host.configured ? '<button type="button" data-pub-remove="media_host">Remove</button>' : ""}</div>`;
 }
 async function loadPublishingSettings() {
@@ -5550,6 +5661,16 @@ async function loadPublishingSettings() {
 $("#publishing-accounts").addEventListener("submit", safe(async (event) => {
   event.preventDefault();
   const form = event.target;
+  if (form.matches("[data-rz-form]")) {
+    const values = {};
+    const key = form.elements.api_key.value.trim();
+    if (key) values.api_key = key;
+    if (form.elements.profile_id) values.profile_id = form.elements.profile_id.value;
+    await api("/api/publishing/rizamo/configure", { values });
+    form.reset();
+    notice("Rizamo key validated and saved (encrypted).");
+    return loadPublishingSettings();
+  }
   const p = form.dataset.pubForm;
   const values = {};
   for (const el of form.elements) {
@@ -5566,7 +5687,8 @@ $("#publishing-accounts").addEventListener("click", safe(async (event) => {
   if (connect) {
     const result = await api(`/api/publishing/${connect.dataset.pubConnect}/connect`, {});
     window.open(result.url, "_blank", "noopener");
-    notice("Finish signing in in the tab that opened, then come back here.");
+    const viaPage = connect.dataset.pubConnect === "instagram" && shareState.pub?.connections?.instagram?.login_method === "unified";
+    notice(viaPage ? "Sign in with Meta in the tab that opened, then paste the address you land on under Instagram." : "Finish signing in in the tab that opened, then come back here.");
     return;
   }
   const disconnect = event.target.closest("[data-pub-disconnect]");
@@ -5583,6 +5705,33 @@ $("#publishing-accounts").addEventListener("click", safe(async (event) => {
     notice("Removed.");
     return loadPublishingSettings();
   }
+  const rzConnect = event.target.closest("[data-rz-connect]");
+  if (rzConnect) {
+    const result = await api("/api/publishing/rizamo/connect", { network: rzConnect.dataset.rzConnect });
+    window.open(result.url, "_blank", "noopener");
+    notice("Authorize the account in Rizamo's tab (within 30 minutes), then press Refresh accounts here.");
+    return;
+  }
+  if (event.target.closest("[data-rz-refresh]")) {
+    await api("/api/publishing/rizamo/refresh", {});
+    notice("Rizamo accounts refreshed.");
+    return loadPublishingSettings();
+  }
+  const rzRemove = event.target.closest("[data-rz-remove]");
+  if (rzRemove) {
+    if (!(await askDialog({ title: "Disconnect this account in Rizamo?", body: "Rizamo removes the account from your team: it stops publishing and is no longer counted. Posts already on Instagram or TikTok stay.", confirmText: "Disconnect", danger: true }))) return;
+    await api("/api/publishing/rizamo/remove-account", { id: rzRemove.dataset.rzRemove });
+    notice("Account removed from Rizamo.");
+    return loadPublishingSettings();
+  }
+  const finish = event.target.closest("[data-pub-code]");
+  if (finish) {
+    const input = finish.closest("details").querySelector("[name=ig_redirect]");
+    const result = await api("/api/publishing/instagram/code", { url: input.value.trim() });
+    input.value = "";
+    notice(`Instagram account @${result.username} connected${result.accounts > 1 ? ` (${result.accounts} accounts shared; choose one below)` : ""}.`);
+    return loadPublishingSettings();
+  }
   const token = event.target.closest("[data-pub-token]");
   if (token) {
     const input = token.closest("details").querySelector("[name=ig_token]");
@@ -5591,6 +5740,28 @@ $("#publishing-accounts").addEventListener("click", safe(async (event) => {
     notice("Instagram account connected with your token.");
     return loadPublishingSettings();
   }
+}));
+$("#publishing-accounts").addEventListener("change", safe(async (event) => {
+  const routeEl = event.target.closest("[data-route]");
+  if (routeEl) {
+    const key = routeEl.dataset.route;
+    event.target.blur();
+    await api("/api/publishing/routing/configure", { values: { [key]: routeEl.type === "checkbox" ? routeEl.checked : routeEl.value } });
+    notice("Publishing route saved.");
+    return loadPublishingSettings();
+  }
+  const method = event.target.closest("[data-pub-method]");
+  const account = event.target.closest("[data-pub-account]");
+  if (!method && !account) return;
+  event.target.blur();
+  if (method) {
+    await api("/api/publishing/instagram/configure", { values: { login_method: method.value } });
+    notice(method.value === "unified" ? "Instagram uses Unified Login for new connections. A connected account keeps working." : "Instagram uses Instagram Login for new connections. A connected account keeps working.");
+  } else {
+    const result = await api("/api/publishing/instagram/account", { id: account.value });
+    notice(`Chopify publishes to @${result.username}.`);
+  }
+  return loadPublishingSettings();
 }));
 $("#hosting-form").addEventListener("submit", safe(async (event) => {
   event.preventDefault();

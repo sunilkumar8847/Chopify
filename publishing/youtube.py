@@ -8,11 +8,9 @@ only reads the entry back: "Published" needs YouTube's confirmed video ID.
 import publish_meta
 import youtube_upload
 from publishing import status as S
-from publishing.base import Adapter, NotConnected, PublishError, RateLimited
+from publishing.base import Adapter, NotConnected, PublishError, Transient, UnknownOutcome
 
 PLATFORM = "youtube"
-STATES = {"queued": S.UPLOADING, "uploading": S.UPLOADING, "quota_wait": S.RATE_LIMITED,
-          "failed": S.FAILED, "cancelled": S.CANCELLED, "draft": S.READY}
 
 
 class YouTube(Adapter):
@@ -53,6 +51,8 @@ class YouTube(Adapter):
     def run(self, job, update, progress):
         try:
             return self._run(job, update, progress)
+        except youtube_upload.StoreBusy as exc:
+            raise Transient(str(exc)) from exc
         except youtube_upload.UploadError as exc:
             raise PublishError(str(exc)) from exc
 
@@ -65,7 +65,7 @@ class YouTube(Adapter):
             meta = publish_meta.clean(job["options"]["metadata"], self.uploads.settings())
             entry = self.uploads.draft(job["project_id"], job["file"], meta,
                                        {"publish_job": job["id"]})
-            if entry["state"] in ("queued", "uploading", "uploaded") and \
+            if entry["state"] in youtube_upload.TAKEN and \
                     entry.get("publish_job") != job["id"]:
                 where = f" ({entry['url']})" if entry.get("url") else ""
                 raise PublishError("This exact video is already queued or uploaded on "
@@ -77,24 +77,21 @@ class YouTube(Adapter):
                 entry = self.uploads.approve(entry["id"], meta, confirm=True)
             update(remote={**remote, "upload_id": entry["id"]})
             self.kick()
-        state = entry["state"]
-        if state == "uploaded":
-            if not entry.get("video_id"):
-                return {"state": S.PROCESSING, "check_after": 30,
-                        "detail": "Waiting for YouTube to confirm the video ID"}
-            return {"state": S.PUBLISHED, "post_id": entry["video_id"],
-                    "url": entry.get("url") or f"https://www.youtube.com/shorts/{entry['video_id']}",
-                    "detail": f"Uploaded as {(entry.get('metadata') or {}).get('privacy')}."}
-        if state == "failed":
-            raise PublishError(f"YouTube upload failed: {entry.get('error') or 'unknown error'}")
-        if state == "cancelled":
+        # Read every few seconds while the upload queue still works on it; the
+        # queue retries by itself, so waiting there never counts as a failure here.
+        stage, label = youtube_upload.stage(entry)
+        detail = ": ".join(filter(None, [label, entry.get("error")]))
+        if stage == "published":
+            return {"state": S.PUBLISHED, "post_id": entry["video_id"], "url": entry.get("url"),
+                    "detail": f"On YouTube as {entry['privacy_status']}."}
+        if stage == "processing":
+            return {"state": S.PROCESSING, "check_after": 15, "detail": label}
+        if stage == "needs_attention":
+            raise UnknownOutcome(detail)
+        if stage == "failed":
+            raise PublishError(f"YouTube upload failed: {entry.get('error') or label}")
+        if stage in ("cancelled", "ready"):
             return {"state": S.CANCELLED, "detail": "The YouTube upload was withdrawn."}
-        if state == "quota_wait":
-            raise RateLimited(entry.get("error") or "Waiting for YouTube quota.",
-                              retry_after=max(60, int((entry.get("next_attempt") or 0)
-                                                      - youtube_upload.time.time()) or 900))
-        progress(S.UPLOADING, "Uploading to YouTube" if state == "uploading" else
-                 "Approved; waiting for the YouTube upload lane",
-                 entry.get("progress") if state == "uploading" else None)
-        return {"state": S.UPLOADING, "check_after": 5,
-                "detail": "Uploading through the YouTube queue"}
+        state = {"rate_limited": S.RATE_LIMITED, "queued": S.QUEUED,
+                 "retry_scheduled": S.QUEUED}.get(stage, S.UPLOADING)
+        return {"state": state, "check_after": 5, "detail": detail}

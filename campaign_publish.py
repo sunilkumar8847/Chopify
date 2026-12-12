@@ -31,6 +31,7 @@ import campaign_render
 import campaigns
 import projects
 import publish_meta
+import youtube_upload
 
 TRACKING_VERSION = 1
 PLATFORMS = {"youtube": "YouTube", "tiktok": "TikTok", "instagram": "Instagram", "x": "X"}
@@ -169,7 +170,8 @@ def prepare(root, campaign_id, project_id, clip_name, regenerate=False):
             return record
         meta, notes = metadata(campaign_id, clip_meta)
         if record:
-            if any(p.get("state") in ("queued", "uploading", "uploaded", "published")
+            if any(p.get("state") in ("queued", "uploading", "uploaded", "published",
+                                      "needs_attention")
                    for p in record["publications"]):
                 raise PublishError("This clip is already being published; its metadata is "
                                    "kept.")
@@ -199,8 +201,8 @@ def save_metadata(campaign_id, key, meta, platform=None):
     clean = publish_meta.clean(meta or {})
 
     def change(record):
-        if any(p.get("state") in ("queued", "uploading", "uploaded") and p["platform"] == "youtube"
-               for p in record["publications"]):
+        if any(p.get("state") in ("queued", "uploading", "uploaded", "needs_attention")
+               and p["platform"] == "youtube" for p in record["publications"]):
             raise PublishError("This clip is queued or uploaded on YouTube; its metadata can "
                                "no longer change here.")
         record["metadata"] = clean
@@ -225,7 +227,8 @@ def publish_youtube(campaign_id, key, uploads, account_status, privacy=None, con
     if not record:
         raise PublishError("Prepare this clip for publishing first.")
     for p in record["publications"]:
-        if p["platform"] == "youtube" and p.get("state") in ("queued", "uploading", "uploaded"):
+        if p["platform"] == "youtube" and p.get("state") in ("queued", "uploading", "uploaded",
+                                                             "needs_attention"):
             raise PublishError("This clip is already queued or uploaded on YouTube.")
     meta = dict(metadata_override or record["metadata"])
     if privacy is not None:
@@ -234,7 +237,7 @@ def publish_youtube(campaign_id, key, uploads, account_status, privacy=None, con
         meta["privacy"] = privacy
     entry = uploads.draft(record["project_id"], record["file"], meta,
                           {"campaign_id": campaign_id})
-    if entry.get("state") in ("uploading", "uploaded", "queued"):
+    if entry.get("state") in ("uploading", "uploaded", "queued", "needs_attention"):
         raise PublishError("This exact video file is already queued or uploaded on YouTube.")
     if entry.get("state") == "draft":
         entry = uploads.update_metadata(entry["id"], meta)
@@ -264,7 +267,9 @@ def sync(campaign_id, uploads):
                 entry = by_id.get(p.get("upload_id"))
                 if p["mode"] != "api" or entry is None:
                     continue
-                new = {"state": entry["state"], "progress": entry.get("progress"),
+                status, label = youtube_upload.stage(entry)
+                new = {"state": entry["state"], "status": status, "label": label,
+                       "progress": entry.get("progress"),
                        "url": entry.get("url"), "error": entry.get("error"),
                        "published_at": entry.get("uploaded_at"),
                        "video_id": entry.get("video_id"),
@@ -293,7 +298,7 @@ def cancel(campaign_id, key, uploads):
 def retry(campaign_id, key, uploads):
     record = entries(campaign_id).get(key) or {}
     pub = next((p for p in record.get("publications", []) if p["platform"] == "youtube"
-                and p.get("state") in ("failed", "quota_wait")), None)
+                and p.get("state") in ("failed", "quota_wait", "needs_attention")), None)
     if not pub:
         raise PublishError("There is no failed YouTube upload to retry.")
     uploads.retry(pub["upload_id"])
@@ -420,10 +425,11 @@ def stage(record, report=None, clip_exists=True):
         "compliance": report and report.get("overall_label"),
         "publication_pending": any(p.get("state") in ("queued", "uploading", "quota_wait",
                                                       "ready_for_manual_upload") for p in pubs),
-        "publication_failed": any(p.get("state") == "failed" for p in pubs),
+        "publication_failed": any(p.get("state") in ("failed", "needs_attention") for p in pubs),
         "publication_successful": bool(published),
         "published": [{"platform": p["platform"], "mode": p["mode"], "url": p["url"],
-                       "published_at": p.get("published_at")} for p in published],
+                       "label": p.get("label"), "published_at": p.get("published_at")}
+                      for p in published],
         "submission": record["submission"]["status"],
         "review": record["review"]["status"],
         "review_label": REVIEW_LABELS[record["review"]["status"]]}

@@ -30,7 +30,14 @@ _DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)
 
 
 class DataApiError(RuntimeError):
-    """The official API could not answer; the message says why and what to do."""
+    """The official API could not answer; the message says why and what to do.
+
+    ``temporary``: asking again later can help. ``quota``: only after the reset.
+    """
+
+    def __init__(self, message, temporary=False, quota=False):
+        super().__init__(message)
+        self.temporary, self.quota = temporary or quota, quota
 
 
 def parse_duration(value):
@@ -72,9 +79,11 @@ class DataClient:
                 status, _, body = self.account.authorized(
                     "GET", f"{youtube_auth.API}/{resource}?{query}", None, None, 30)
             except youtube_auth.AuthError as exc:
-                raise DataApiError(f"The YouTube connection needs attention: {exc}") from exc
+                raise DataApiError(
+                    f"The YouTube connection needs attention: {exc}",
+                    temporary=isinstance(exc, youtube_auth.AuthUnavailable)) from exc
             except OSError as exc:
-                raise DataApiError(f"YouTube could not be reached: {exc}") from exc
+                raise DataApiError(f"YouTube could not be reached: {exc}", temporary=True) from exc
         elif self.api_key and not need_oauth:
             if self.record_usage:
                 self.record_usage(youtube_auth.GENERAL_BUCKET, 1)
@@ -83,7 +92,7 @@ class DataClient:
                     "GET", f"{youtube_auth.API}/{resource}?{query}&{urlencode({'key': self.api_key})}",
                     {}, None, 30)
             except OSError as exc:
-                raise DataApiError(f"YouTube could not be reached: {exc}") from exc
+                raise DataApiError(f"YouTube could not be reached: {exc}", temporary=True) from exc
         elif need_oauth:
             raise DataApiError("Connect your YouTube channel in Studio (Publish > Connect) "
                                "to monitor it through the official API.")
@@ -94,9 +103,13 @@ class DataClient:
         if status == 200:
             return json.loads(body.decode("utf-8"))
         reason, message = _reason(body)
-        if reason in {"quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"}:
+        if reason in {"quotaExceeded", "dailyLimitExceeded"}:
             raise DataApiError("YouTube's daily API quota is used up (it resets at midnight "
-                               "Pacific Time). Nothing else was tried.")
+                               "Pacific Time). Nothing else was tried.", quota=True)
+        if status >= 500 or status == 429 or reason in {
+                "rateLimitExceeded", "userRateLimitExceeded", "backendError", "internalError"}:
+            raise DataApiError(f"YouTube is busy right now ({reason or status}). Try again in a "
+                               "moment.", temporary=True)
         if reason in {"keyInvalid", "accessNotConfigured", "forbidden"} or status in (401, 403):
             raise DataApiError(f"YouTube refused the API request ({reason or status}). "
                                "Check the API key or the channel connection.")
@@ -111,6 +124,15 @@ class DataClient:
             "part": "snippet,contentDetails,status,liveStreamingDetails,statistics",
             "id": ",".join(video_ids[:50]), "maxResults": 50})
         return {item["id"]: describe(item) for item in data.get("items") or []}
+
+    def file_sizes(self, video_ids):
+        """{video id: bytes of the uploaded file}; YouTube tells only the owner."""
+        if not video_ids:
+            return {}
+        data = self._get("videos", {"part": "fileDetails", "id": ",".join(video_ids[:50]),
+                                    "maxResults": 50}, need_oauth=True)
+        return {i["id"]: int((i.get("fileDetails") or {}).get("fileSize") or 0)
+                for i in data.get("items") or []}
 
     def video(self, video_id):
         """Metadata for one video, or None when YouTube has no such public video."""

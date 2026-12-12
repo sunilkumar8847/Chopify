@@ -56,11 +56,18 @@ class AuthError(RuntimeError):
     """Sign-in or token problem the user has to act on."""
 
 
+class AuthUnavailable(AuthError):
+    """Google could not refresh the sign-in right now; it is still valid."""
+
+
 # ------------------------------------------------------------- config folder
 
 def config_dir():
     if os.environ.get("CHOPIFY_CONFIG"):
         return Path(os.environ["CHOPIFY_CONFIG"])
+    # Runs that skip tests/conftest.py must never reach the real sign-in and queue.
+    if os.environ.get("PYTEST_VERSION") or "pytest" in sys.modules:
+        raise RuntimeError("Tests must set CHOPIFY_CONFIG to a temporary folder.")
     if sys.platform == "win32" and os.environ.get("APPDATA"):
         return Path(os.environ["APPDATA"]) / "Chopify"
     return Path.home() / ".config" / "chopify"
@@ -147,6 +154,9 @@ def http_request(method, url, headers=None, body=None, timeout=60):
         data = response.read()
         return (response.status,
                 {k.lower(): v for k, v in response.getheaders()}, data)
+    except http.client.HTTPException as exc:
+        # A cut or garbled answer is a network problem for every caller.
+        raise ConnectionError(f"Broken answer from the server ({exc.__class__.__name__})") from exc
     finally:
         connection.close()
 
@@ -370,7 +380,8 @@ class YouTubeAccount:
                 _write_secret(self.token_path, token)
                 raise AuthError("YouTube access expired or was revoked. "
                                 "Connect the channel again.")
-            raise AuthError(f"Could not refresh YouTube access (HTTP {status}).")
+            error = AuthUnavailable if status >= 500 or status == 429 else AuthError
+            raise error(f"Could not refresh YouTube access (HTTP {status}).")
 
     def authorized(self, method, url, headers=None, body=None, timeout=120):
         """API call with a fresh token; refreshes once on 401.

@@ -1,5 +1,50 @@
 """Shared test setup."""
+import hashlib
+import os
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
+
+# The real per-user folder (YouTube sign-in, upload queue, publishing jobs).
+# Found before anything is redirected; tests may neither read nor write it.
+REAL_CONFIG = (Path(os.environ["APPDATA"]) / "Chopify" if os.environ.get("APPDATA")
+               else Path.home() / ".config" / "chopify")
+_FILE_EVENTS = {"open", "os.rename", "os.remove", "os.mkdir", "os.rmdir", "os.link",
+                "os.symlink", "os.truncate", "os.chmod", "os.utime", "sqlite3.connect",
+                "shutil.copyfile", "shutil.move", "shutil.rmtree"}
+_real_state = {}
+
+
+def _normal(path):
+    return os.path.normcase(os.path.abspath(os.fsdecode(path)))
+
+
+PROTECTED = [_normal(REAL_CONFIG)]       # test_isolation.py adds a decoy folder
+
+
+def is_protected(path):
+    path = _normal(path)
+    return any(path == root or path.startswith(root + os.sep) for root in PROTECTED)
+
+
+def _real_config_state():
+    """{relative path: sha256} of the real folder; nothing is ever printed but names."""
+    return {str(p.relative_to(REAL_CONFIG)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(REAL_CONFIG.rglob("*")) if p.is_file()} if REAL_CONFIG.is_dir() else {}
+
+
+def _audit(event, args):
+    """Stops, inside Python itself, real-config access and non-local connections."""
+    if event in _FILE_EVENTS:
+        for value in args[:2]:
+            if isinstance(value, (str, bytes, os.PathLike)) and is_protected(value):
+                raise AssertionError(f"Test tried to use the real Chopify folder ({event}).")
+    elif event == "socket.connect" and isinstance(args[1], tuple):
+        host = str(args[1][0])
+        if not (host.startswith("127.") or host in ("localhost", "::1", "")):
+            raise AssertionError(f"Test tried to reach the network: {host}")
 
 
 @pytest.fixture(autouse=True)
@@ -60,11 +105,9 @@ def _scheduler_flag(monkeypatch, request):
 
 
 _REAL_LOGS = {}
-_SESSION_ENV = {}
 
 
 def _real_log_dir():
-    from pathlib import Path
     return Path(__file__).resolve().parent.parent / "logs"
 
 
@@ -77,11 +120,13 @@ def pytest_configure(config):
     # background thread that outlives its test (after monkeypatch restored the
     # environment) still logs and keeps its config in temporary folders, never
     # in the real logs/ folder or %APPDATA%\Chopify.
-    import os
-    import tempfile
+    # APPDATA itself is redirected too, for child processes and for code that
+    # runs without CHOPIFY_CONFIG.
+    _real_state.update(_real_config_state())
+    sys.addaudithook(_audit)
     session = tempfile.mkdtemp(prefix="chopify-tests-")
-    for name, sub in (("CHOPIFY_LOG_DIR", "logs"), ("CHOPIFY_CONFIG", "config")):
-        _SESSION_ENV[name] = os.environ.get(name)
+    for name, sub in (("CHOPIFY_LOG_DIR", "logs"), ("CHOPIFY_CONFIG", "config"),
+                      ("APPDATA", "appdata")):
         os.makedirs(os.path.join(session, sub), exist_ok=True)
         os.environ[name] = os.path.join(session, sub)
     # Remember the size of the real log files to check the end of the run.
@@ -95,12 +140,15 @@ def pytest_sessionfinish(session, exitstatus):
     """Fail the run if this test process wrote a line to the real logs.
     Only lines with this process id count: a Studio you are running at the
     same time keeps writing its own lines there."""
-    import os
-    for name, value in _SESSION_ENV.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+    # The environment stays redirected: a background thread may still be running.
+    PROTECTED.clear()
+    after = _real_config_state()
+    PROTECTED.append(_normal(REAL_CONFIG))
+    changed = sorted(k for k in {*_real_state, *after} if _real_state.get(k) != after.get(k))
+    if changed:
+        print(f"\nThe real Chopify folder changed during this run (close Studio before "
+              f"testing): {', '.join(changed)}")
+        session.exitstatus = 1
     real = _real_log_dir()
     if not real.is_dir():
         return

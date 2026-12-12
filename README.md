@@ -557,7 +557,7 @@ list** saves the link to your watch list.
 For YouTube you can also publish one clip with **Publish…** on an exported
 clip, or turn on **Auto-publish…** for a project (choose channel, visibility,
 made-for-kids, region, templates, daily limit and minimum score, then tick the
-consent box). **Turn off auto-publish** withdraws anything not yet uploading.
+consent box). **Turn off auto-publish** withdraws anything not yet uploading, also clips that wait for a retry.
 
 ### Manage projects and storage
 

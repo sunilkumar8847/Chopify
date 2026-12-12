@@ -8,6 +8,7 @@ uploaded: YouTube only gets a draft in the local upload queue.
 """
 import json
 import threading
+import time
 
 import pytest
 
@@ -232,11 +233,14 @@ def test_share_center_offers_four_destinations_with_clear_modes(browser, studio)
                              " icon: !!b.querySelector('svg')}))")
     assert [c["p"] for c in cards] == ["youtube", "instagram", "tiktok", "x"]
     assert all(c["pressed"] == "false" and c["icon"] for c in cards)
-    # nothing is connected: every card says so and why, none claims it can publish
+    # nothing is connected: every card says so and why, none claims it can publish;
+    # defaults: Instagram through Rizamo, TikTok and X as manual exports
     assert all("Needs configuration" in c["text"] or "Not connected" in c["text"]
-               for c in cards)
-    assert "Settings" in cards[0]["text"] and "App ID" in cards[1]["text"]
-    assert "client key" in cards[2]["text"] and "client ID" in cards[3]["text"]
+               for c in cards[:2])
+    assert "Settings" in cards[0]["text"] and "Rizamo API key" in cards[1]["text"]
+    for card in cards[2:]:
+        assert "Not eligible" in card["text"] and "manual export" in card["text"]
+        assert "Manual export" in card["text"]
     assert browser.evaluate("document.querySelector('#share-prepare').disabled") is True
     assert browser.evaluate("document.querySelector('#share-publish').disabled") is True
     assert browser.evaluate("[...document.querySelectorAll('.share-result')]"
@@ -298,6 +302,8 @@ def test_publish_to_three_platforms_after_review_with_confirmed_results(browser,
     social.x_processing = ["succeeded"]
     monkeypatch.setattr(transport, "default", social)
     pub = studio.app.publisher
+    from test_publishing import native_routes
+    native_routes(pub)                  # this test drives the native adapters
     configure_all(pub)
     for platform in ("instagram", "tiktok", "x"):
         connect(pub, platform)
@@ -320,7 +326,7 @@ def test_publish_to_three_platforms_after_review_with_confirmed_results(browser,
     browser.wait("document.querySelector('#notice').textContent.includes('started')", timeout=15)
     pub.kick()
     for platform, label in (("instagram", "Published"), ("x", "Published"),
-                            ("tiktok", "Draft uploaded to TikTok, awaiting user completion")):
+                            ("tiktok", "Awaiting the creator to complete publishing inside TikTok")):
         browser.wait(f"document.querySelector('[data-result=\"{platform}\"] .job-block .share-chip')"
                      f"?.textContent === {json.dumps(label)}", timeout=40)
     ig = browser.evaluate("document.querySelector('[data-result=instagram] .job-block').textContent")
@@ -334,15 +340,95 @@ def test_publish_to_three_platforms_after_review_with_confirmed_results(browser,
     assert not browser.exceptions, browser.exceptions
 
 
+def _rizamo_studio(studio, monkeypatch, outcome):
+    """Default routes, a fake Rizamo with one Instagram account (no real API)."""
+    import publishing.rizamo as rizamo
+    from publishing import transport
+    from test_rizamo import IG_ACC, KEY, FakeRizamo
+    social = FakeRizamo()
+    social.accounts = [dict(IG_ACC)]
+    social.outcome = outcome
+    monkeypatch.setattr(transport, "default", social)
+    monkeypatch.setattr(rizamo, "POLL_SECONDS", 1)
+    pub = studio.app.publisher
+    pub.configure("rizamo", {"api_key": KEY})
+    return social, pub
+
+
+def _publish_instagram(browser, studio, social, pub):
+    pid, path, clip = make_clip(studio.app)
+    _open_share(browser, studio, pid)
+    click(browser, '[data-share-dest="instagram"]')
+    browser.wait("document.querySelectorAll('[data-platform-settings]').length === 1")
+    text = browser.evaluate("document.querySelector('[data-share-dest=instagram]').textContent")
+    assert "@gta_clips" in text and "Rizamo" in text
+    click(browser, "#share-publish")
+    browser.wait("document.querySelector('#publish-review').open", timeout=15)
+    assert "Instagram" in browser.evaluate(
+        "document.querySelector('#publish-review-body').textContent")
+    assert not social.rz("/media") and pub.queue.jobs() == [], "nothing before confirming"
+    click(browser, "#publish-review-go")
+    browser.wait("document.querySelector('#notice').textContent.includes('started')", timeout=15)
+    pub.kick()
+
+
+def test_instagram_through_rizamo_locks_the_reviewed_account(browser, studio, monkeypatch):
+    social, pub = _rizamo_studio(studio, monkeypatch, ["published"])
+    _publish_instagram(browser, studio, social, pub)
+    browser.wait("document.querySelector('[data-result=\"instagram\"] .job-block .share-chip')"
+                 "?.textContent === 'Published'", timeout=40)
+    job = pub.queue.jobs()[0]
+    assert job["options"]["locked_account_id"] == "acc_ig1"
+    assert job["options"]["provider"] == "rizamo"
+    assert len(social.posts) == 1 and len(social.published()) == 1
+    assert not browser.exceptions, browser.exceptions
+
+
+def test_unknown_publication_offers_check_again_and_never_reposts(browser, studio,
+                                                                  monkeypatch):
+    social, pub = _rizamo_studio(studio, monkeypatch, ["unknown"])
+    _publish_instagram(browser, studio, social, pub)
+    chip = "document.querySelector('[data-result=\"instagram\"] .job-block .share-chip')"
+    browser.wait(f"{chip}?.textContent === 'Publication status unknown'", timeout=40)
+    block = browser.evaluate("document.querySelector('[data-result=instagram] .job-block')"
+                             ".textContent")
+    assert "Check again" in block and "Cancel" not in block
+    assert "I checked" not in block and "Retry" not in block, "no way to post it again"
+    click(browser, "[data-result=instagram] [data-job-retry]")
+    browser.wait("document.querySelector('#notice').textContent.includes('Checking the post')",
+                 timeout=15)
+    pub.kick()
+    browser.wait(f"{chip}?.textContent === 'Publication status unknown'", timeout=40)
+    assert len(social.posts) == 1 and len(social.rz("/publish")) == 1
+    assert not browser.exceptions, browser.exceptions
+
+
+def test_failed_instagram_publication_offers_no_retry(browser, studio, monkeypatch):
+    social, pub = _rizamo_studio(studio, monkeypatch, ["failed"])
+    _publish_instagram(browser, studio, social, pub)
+    chip = "document.querySelector('[data-result=\"instagram\"] .job-block .share-chip')"
+    browser.wait(f"{chip}?.textContent === 'Failed'", timeout=40)
+    block = browser.evaluate("document.querySelector('[data-result=instagram] .job-block')"
+                             ".textContent")
+    assert "Retry" not in block and "manual export" in block
+    assert browser.evaluate("document.querySelector('[data-result=instagram] [data-job-retry]')"
+                            " === null")
+    assert len(social.rz("/publish")) == 1
+    assert not browser.exceptions, browser.exceptions
+
+
 def test_settings_lists_publishing_accounts_without_revealing_secrets(browser, studio):
     studio.app.publisher.configure("x", {"client_id": "x-client-id",
                                          "client_secret": "x-client-secret-123"})
     open_studio(browser, studio, "#settings")
-    browser.wait("document.querySelectorAll('[data-pub]').length === 3", timeout=15)
+    browser.wait("document.querySelectorAll('[data-pub]').length === 4", timeout=15)
     text = browser.evaluate("document.querySelector('#settings-publishing').innerHTML")
     assert "x-client-secret-123" not in text and "••••-123" in text
     assert "/oauth/x/callback" in text and "Needs configuration" in text
-    assert browser.evaluate("document.querySelector('#hosting-form [name=endpoint]') !== null")
+    # zero-cost default: Instagram goes through Rizamo, so no media hosting fields
+    assert browser.evaluate("document.querySelector('#hosting-form [name=endpoint]') === null")
+    assert "through Rizamo" in browser.evaluate("document.querySelector('#hosting-form').textContent")
+    assert "Free plan" in text or "Rizamo" in text
 
 
 def test_one_destination_failing_shows_its_error_and_keeps_the_rest(browser, studio,
@@ -371,11 +457,72 @@ def test_youtube_published_only_with_a_confirmed_upload(browser, studio):
     studio.app.share_prepare(pid, clip.name, ["youtube"], TEXT)
     entry = studio.app.uploads.entries()[0]
     studio.app.uploads._save([{**entry, "state": "uploaded",
-                               "url": "https://youtube.com/shorts/v1"}])
+                               "url": "https://youtube.com/shorts/v1", "next_check": 9e12}])
     _open_share(browser, studio, pid)
     result = "document.querySelector('[data-result=\"youtube\"]')"
+    assert browser.evaluate(f"{result}.querySelector('.share-chip').textContent") == \
+        "Processing on YouTube"
+    studio.app.uploads._mutate(entry["id"], lambda e: e.update(
+        youtube_status="processed", privacy_status="public"))
+    browser.evaluate("refreshShare()", await_promise=True)
     assert browser.evaluate(f"{result}.querySelector('.share-chip').textContent") == "Published"
+    chosen = {"status": {"privacyStatus": "public"}}    # private was chosen too late
+    for seen, label, fact in ((None, "On YouTube, visibility not confirmed",
+                               "visibility not confirmed by YouTube yet"),
+                              ("public", "Public on YouTube, you chose private",
+                               "visible as public (you chose private)")):
+        studio.app.uploads._mutate(entry["id"], lambda e, s=seen: e.update(
+            privacy_status=s, sent=chosen, metadata={**e["metadata"], "privacy": "private"}))
+        browser.evaluate("refreshShare()", await_promise=True)
+        assert browser.evaluate(f"{result}.querySelector('.share-chip').textContent") == label
+        for place in (result, "document.querySelector('#share-history')"):
+            text = browser.evaluate(f"{place}.textContent")
+            assert fact in text and "will be private" not in text and "Published" not in text
+    studio.app.uploads._mutate(entry["id"], lambda e: e.update(sent=None, privacy_status="public"))
     assert browser.evaluate(f"{result}.querySelector('a').href") == "https://youtube.com/shorts/v1"
+
+
+def test_history_shows_the_saved_upload_once_and_asks_before_sending_again(browser, studio):
+    app = studio.app
+    app.settings.update({"uploads_paused": True})       # nothing is sent in this test
+    pid, path, clip = make_clip(app)
+    app.share_prepare(pid, clip.name, ["youtube"], TEXT)
+    [entry] = app.uploads.entries()
+
+    def save(**fields):
+        app.uploads._mutate(entry["id"], lambda e: e.update(
+            approved_at=1.0, size=4 * 1048576, **fields))
+        browser.evaluate("refreshShare()", await_promise=True)
+        return browser.evaluate("document.querySelector('#share-history').textContent")
+    job = app.publisher.queue.submit("youtube", pid, clip.name, clip, {"id": "UC1"}, {})
+    app.publisher.queue._mutate(job["id"], lambda j: j.update(
+        state="cancelled", next_at=None, remote={"upload_id": entry["id"]}))
+    _open_share(browser, studio, pid)
+
+    text = save(state="queued")
+    assert browser.evaluate("document.querySelectorAll('#share-history tr').length") == 1, \
+        "the job and its upload are one publication"
+    assert "Queued" in text and "Uploading" not in text
+    assert "Share & Export · YouTube API upload" in text
+    text = save(state="failed", next_attempt=time.time() + 900, bytes_sent=1048576, attempts=5,
+                last_progress_at=time.time() - 300, error="Temporary network problem")
+    for part in ("Retry scheduled", "25% (1.0 of 4.0 MB)", "last progress 5 min ago", "attempt 5",
+                 "next try", "Temporary network problem", "Resume"):
+        assert part in text, part
+
+    save(state="needs_attention", next_attempt=None, final_sent=True, error="It may be there.")
+    button = "#share-history [data-upload-retry]"
+    assert browser.evaluate(f"document.querySelector('{button}').textContent") == "Resolve…"
+    click(browser, button)
+    browser.wait("document.querySelector('#app-dialog').open")
+    click(browser, "#app-dialog-ok")                    # no link: it is not on the channel
+    browser.wait("document.querySelector('#app-dialog-ok').textContent.includes('upload again')")
+    assert app.uploads.get(entry["id"])["state"] == "needs_attention", "not before you confirm"
+    click(browser, "#app-dialog-ok")
+    browser.wait("document.querySelector('#share-history').textContent.includes('Queued')")
+    saved = app.uploads.get(entry["id"])
+    assert saved["state"] == "queued" and saved["confirmed_absent"] is True
+    assert len(app.uploads.entries()) == 1 and browser.exceptions == []
 
 
 @pytest.mark.parametrize("width,height", [(390, 844), (820, 1180), (1366, 768)])
@@ -426,3 +573,30 @@ def test_no_console_errors_walking_through_every_view(browser, studio):
     errors = [c for c in browser.console if c["level"] == "error"
               and "favicon" not in (c["text"] or "")]
     assert not errors and not browser.exceptions, (errors, browser.exceptions)
+
+
+def test_settings_show_instagram_unified_login_fields_and_hide_hosting(browser, studio):
+    studio.app.publisher.set_routes({"instagram": "native"})
+    studio.app.publisher.configure("instagram", {
+        "login_method": "unified", "app_id": "998877665544",
+        "app_secret": "meta-app-secret-xyz789", "config_id": "1122334455667788",
+        "redirect_url": "https://chopify.example.net/meta/callback"})
+    open_studio(browser, studio, "#settings/settings-publishing")
+    browser.wait("document.querySelectorAll('[data-pub]').length === 4", timeout=15)
+    ig = "document.querySelector('[data-pub=instagram]')"
+    html = browser.evaluate(f"{ig}.innerHTML")
+    assert "meta-app-secret-xyz789" not in html
+    assert browser.evaluate(f"{ig}.querySelector('[name=login_method]').value") == "unified"
+    assert browser.evaluate(f"{ig}.querySelector('[name=config_id]').value") == "1122334455667788"
+    assert "https://chopify.example.net/meta/callback" in html and "HTTPS" in html
+    assert browser.evaluate(f"!!{ig}.querySelector('[data-pub-code]')")
+    assert "Platform approval" in html
+    hosting = browser.evaluate("document.querySelector('#hosting-form').textContent")
+    assert "Not needed" in hosting
+    assert browser.evaluate("document.querySelector('#hosting-form [name=endpoint]') === null")
+    browser.evaluate(f"(() => {{ const s = {ig}.querySelector('[name=login_method]');"
+                     " s.value = 'instagram'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    browser.wait("document.querySelector('#hosting-form [name=endpoint]') !== null", timeout=15)
+    assert browser.evaluate(f"{ig}.querySelector('[name=config_id]')") is None
+    assert studio.app.publisher.vault.read("instagram", "app")["config_id"] == "1122334455667788",         "switching the method keeps the saved Unified Login settings"
+    assert not browser.exceptions, browser.exceptions

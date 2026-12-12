@@ -26,7 +26,6 @@ Chopify never claims to change YouTube's own decisions: age restrictions,
 "made for kids" reviews and Shorts classification are YouTube's.
 Every finished upload is verified with ``videos.list`` (official API).
 """
-import json
 import re
 import secrets
 import threading
@@ -34,6 +33,8 @@ import time
 from pathlib import Path
 
 import applog
+import jsoncache
+import projects
 import publish_meta
 import youtube_auth
 
@@ -83,23 +84,33 @@ class ConsentStore:
         self.lock = threading.RLock()
 
     def all(self):
+        """Every consent ever given. Unreadable is an error, never "no consent":
+        saving on top of that would erase the history."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            data = projects.read_json(self.path) if self.path.exists() else []
         except (OSError, ValueError):
-            return []
+            data = None
+        if not isinstance(data, list):
+            raise ConsentError("The auto-publish settings could not be read; nothing was "
+                               "changed. Try again.")
+        return data
 
     def _save(self, items):
         self.dir.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(json.dumps(items, indent=1), encoding="utf-8")
-        temp.replace(self.path)
+        jsoncache.write_atomic(self.path, items)
 
     def active_for(self, project_id):
         for item in reversed(self.all()):
             if item["project_id"] == project_id and not item.get("revoked_at"):
                 return item
         return None
+
+    def covers(self, entry):
+        """Whether the consent an upload was queued under still stands. One given
+        after you turned auto-publish off does not bring older clips back."""
+        return self.active_for(entry["project_id"]) is not None and any(
+            item["id"] == entry["consent_id"] and item.get("revoked_reason") != "user"
+            for item in self.all())
 
     def create(self, project_id, choices, channel, category_check=None):
         """Record an explicit consent. ``channel`` = the connected channel info."""
@@ -192,6 +203,8 @@ class AutoPublisher:
         self.channel = channel            # () -> connected channel {id, title} or None
         self.clock = clock
         self.lock = threading.Lock()
+        # The upload worker asks before it starts a clip queued by auto-publish.
+        uploads.consent_active = store.covers
 
     def preview(self, consent_or_choices, values):
         return {"title": render_template(consent_or_choices.get("title_template"), values),
@@ -206,6 +219,10 @@ class AutoPublisher:
 
     def offer(self, project_id, clip_path, values, score=None):
         """A clip is ready. Returns the queued entry, or (None, reason)."""
+        with self.lock:                   # turning auto-publish off waits for this
+            return self._offer(project_id, clip_path, values, score)
+
+    def _offer(self, project_id, clip_path, values, score):
         consent = self.store.active_for(project_id)
         if consent is None:
             return None, "no consent"
@@ -217,37 +234,42 @@ class AutoPublisher:
             applog.warning("publish.auto", "Connected channel differs from the consented one; "
                            "nothing queued", project_id=project_id)
             return None, "connected channel is not the consented channel"
-        with self.lock:
-            if self._today(consent) >= consent["daily_limit"]:
-                return None, f"daily limit of {consent['daily_limit']} reached"
-            meta = publish_meta.clean({
-                "title": render_template(consent["title_template"], values),
-                "description": render_template(consent["description_template"], values),
-                "privacy": consent["visibility"], "category_id": consent["category_id"],
-                "made_for_kids": consent["made_for_kids"],
-                "tags": [values.get("game")] if values.get("game") else []},
-                self.uploads.settings())
-            entry = self.uploads.draft(project_id, clip_path, {**meta, "source": "consent"},
-                                       {"consent_id": consent["id"]})
-            if entry["state"] in ("queued", "uploading", "uploaded"):
-                return entry, "already queued or uploaded"
-            if entry.get("consent_id") != consent["id"]:
-                self.uploads._mutate(entry["id"], lambda e: e.update(consent_id=consent["id"]))
-            entry = self.uploads.approve(entry["id"], meta, confirm=True)
-            applog.info("publish.auto", f"Queued under consent ({consent['visibility']})",
-                        project_id=project_id, consent=consent["id"], entry=entry["id"])
-            return entry, "queued"
+        if self._today(consent) >= consent["daily_limit"]:
+            return None, f"daily limit of {consent['daily_limit']} reached"
+        meta = publish_meta.clean({
+            "title": render_template(consent["title_template"], values),
+            "description": render_template(consent["description_template"], values),
+            "privacy": consent["visibility"], "category_id": consent["category_id"],
+            "made_for_kids": consent["made_for_kids"],
+            "tags": [values.get("game")] if values.get("game") else []},
+            self.uploads.settings())
+        entry = self.uploads.draft(project_id, clip_path, {**meta, "source": "consent"},
+                                   {"consent_id": consent["id"]})
+        if entry["state"] in ("queued", "uploading", "uploaded", "needs_attention"):
+            return entry, "already queued or uploaded"
+        entry = self.uploads.approve(entry["id"], meta, confirm=True, consent_id=consent["id"])
+        applog.info("publish.auto", f"Queued under consent ({consent['visibility']})",
+                    project_id=project_id, consent=consent["id"], entry=entry["id"])
+        return entry, "queued"
 
     def revoke(self, project_id):
-        consent = self.store.revoke(project_id)
-        withdrawn = 0
-        for entry in self.uploads.entries():
-            if entry.get("consent_id") == consent["id"] and entry["state"] in ("queued",
-                                                                               "quota_wait"):
-                self.uploads._mutate(entry["id"], lambda e: e.update(
-                    state="draft", approved_at=None, error="Consent revoked."))
-                withdrawn += 1
-        return {"consent": consent, "withdrawn": withdrawn}
+        """Turn auto-publish off and take back every clip it queued for this project
+        (also under an earlier, replaced consent). Clips YouTube may already have
+        (``checking``) are looked for, not sent. Clips you approved yourself stay."""
+        withdrawn = checking = 0
+        with self.lock:
+            consent = self.store.revoke(project_id)
+            try:
+                for entry in self.uploads.entries():
+                    if entry["project_id"] == project_id and entry.get("consent_id") \
+                            and entry["state"] not in ("draft", "uploaded", "cancelled"):
+                        done = self.uploads.withdraw(entry["id"])
+                        withdrawn, checking = withdrawn + done, checking + (not done)
+            except ValueError as exc:
+                # The worker asks for the consent itself before it starts a clip.
+                applog.warning("publish.consent", f"Waiting uploads are withdrawn later: {exc}",
+                               project_id=project_id)
+        return {"consent": consent, "withdrawn": withdrawn, "checking": checking}
 
 
 def youtube_upload_day(ts):

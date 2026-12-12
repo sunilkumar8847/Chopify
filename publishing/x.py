@@ -116,8 +116,10 @@ class X(Adapter):
         if status >= 500:
             raise Transient("X sign-in service is temporarily unavailable.")
         if status != 200 or not data.get("access_token"):
-            raise TokenExpired(f"X refused the sign-in: "
-                               f"{data.get('error_description') or data.get('error') or status}")
+            message = data.get("error_description") or data.get("error") or status
+            hidden = (app.get("client_secret"), form.get("code"), form.get("refresh_token"),
+                      form.get("code_verifier"))
+            raise TokenExpired(f"X refused the sign-in: {transport.redact(message, *hidden)}")
         return data
 
     def finish(self, code, redirect, verifier=None, **_):
@@ -159,6 +161,8 @@ class X(Adapter):
                 "reason": "", "can_publish": False,
                 "app_configured": bool(app.get("client_id")),
                 "costs_acknowledged": bool(app.get("costs_acknowledged")),
+                "approval": "No app review. App permissions must be Read and write; each post "
+                            "is billed to your developer account's API credits.",
                 "cost": {"post_usd": POST_PRICE_USD,
                          "note": "X bills your developer account per request (pay-per-use): "
                                  f"${POST_PRICE_USD} per post created. The pricing page lists "

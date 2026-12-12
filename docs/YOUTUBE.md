@@ -49,8 +49,54 @@ upload does not specify one.
    New uploads are **private** by default; Chopify never makes a video public
    on its own. Change the default or a single clip's privacy yourself.
 4. Progress, success (with a link) or the reason for a failure appear on the
-   clip. **Retry** resumes a failed upload; **Withdraw** removes one that has
+   clip. **Retry** continues the same upload; **Withdraw** removes one that has
    not started uploading.
+
+### What each status means
+
+Clips upload one after another. Each has its own upload session, progress and
+error, so one that fails or waits never holds back the others.
+
+| Status | Meaning |
+|---|---|
+| Queued | Approved; its turn has not come. Nothing has been sent |
+| Preparing / Uploading | Being sent now, with percent and the time of the last progress |
+| No progress | No byte was accepted for 20 minutes; Chopify ends the attempt and tries again later |
+| Retry scheduled | A temporary network or YouTube problem; continues by itself at the time shown |
+| Waiting for the daily limit | Your Chopify limit or YouTube's quota; continues after the reset |
+| Processing on YouTube | YouTube has the whole video and is still working on it |
+| Published / Published (unlisted) / On YouTube (private) | YouTube confirmed the video; this is its real visibility |
+| Failed | YouTube refused it or could not process it; the reason is shown |
+| Needs attention | YouTube may already have this video, but cannot confirm it |
+| On YouTube, visibility not confirmed | The video is there; YouTube has not said yet who can see it |
+| Public on YouTube, you chose private | YouTube had the whole video before you changed its privacy. Change it in YouTube Studio |
+
+After a crash or restart, interrupted uploads go back to Queued and continue
+from the last byte YouTube stored.
+
+**Changing a clip after a failed attempt.** YouTube keeps the title and privacy
+an upload was started with, so Chopify starts a new upload for your change. If
+the last part of the old one was already sent, it first waits 10 minutes and
+checks that the old video did not arrive. Saving a change to a clip that waits
+always needs your approval again before it is uploaded.
+
+**Needs attention.** Once the last part was sent, a lost answer or a missing
+upload session never counts as "not uploaded". Chopify looks for a video with
+the same title and the same file size among your channel's newest 50 uploads.
+Without a certain match, or when YouTube refuses to answer, it never sends the
+clip again by itself. Press **Resolve…**: paste the
+link if the video is in YouTube Studio → Content, or confirm that it is not
+there to upload it again.
+
+**Turning off auto-publish** puts every clip it queued and that still waits,
+also for a retry, back to draft. A running attempt finishes but is not
+repeated. A clip YouTube may already have is only looked for, never sent again
+without your decision. Clips you approved yourself are not affected.
+
+The queue is `%APPDATA%\Chopify\uploads.json`. While another program holds
+that file, Chopify tries again every 30 seconds. **Share & Export** keeps its own
+job list in `publishing\jobs.json`; for YouTube such a job only follows its
+entry in the upload queue, and the history shows the two as one row.
 
 **Thumbnails.** Since the **November 3, 2026** revision, YouTube's
 `thumbnails.set` method accepts custom thumbnails for Shorts once the video
@@ -101,7 +147,7 @@ not YouTube, decides how many clips go up per day.
 
 Settings → YouTube account shows all three counters and when they reset. Chopify never
 starts an upload that would exceed any of them; the clip shows "Waiting for
-YouTube quota" and continues automatically after the reset. If YouTube itself
+the daily limit" and continues automatically after the reset. If YouTube itself
 reports an exhausted quota, or that the channel reached its daily upload
 limit (`uploadLimitExceeded`), the clip waits and continues automatically
 (after the next reset, or after 24 hours for the channel limit). If Google

@@ -51,6 +51,13 @@ class UnknownOutcome(PublishError):
     state = "needs_attention"
 
 
+class PublicationUnknown(UnknownOutcome):
+    """A publish request reached the provider, but whether the post went out
+    could not be established. The job keeps its post ID; only a check of that
+    post (or your confirmation that it is not on the account) moves it on."""
+    state = "unknown_publication_status"
+
+
 class TokenExpired(PublishError):
     state = "not_connected"
 

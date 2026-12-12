@@ -6,8 +6,10 @@ Two workflows:
 * **Upload (draft)** - scope ``video.upload``: ``POST
   /v2/post/publish/inbox/video/init/``, the video is sent in chunks to the
   returned ``upload_url`` and lands in the creator's TikTok inbox. The creator
-  finishes editing and posting in TikTok. Status: "Draft uploaded to TikTok,
-  awaiting user completion" until TikTok reports PUBLISH_COMPLETE.
+  finishes editing and posting in TikTok. Statuses: "Draft uploaded to
+  TikTok" (upload finished, TikTok processing it), "Awaiting the creator to
+  complete publishing inside TikTok" (SEND_TO_USER_INBOX) and "Published" only
+  when TikTok reports PUBLISH_COMPLETE.
 * **Direct Post** - scope ``video.publish``: creator info is queried, the user
   picks the privacy level from the creator's own options (no default) and the
   interaction settings, then ``POST /v2/post/publish/video/init/``.
@@ -20,7 +22,7 @@ channels does not qualify, so Direct Post stays disabled unless you confirm in
 Settings that your TikTok app passed TikTok's audit for a public-audience
 product. Chopify adds no watermark or promotional branding to the video.
 """
-import math
+import hashlib
 import os
 import time
 from urllib.parse import urlencode
@@ -115,7 +117,10 @@ class TikTok(Adapter):
         scopes = ["user.info.basic", SCOPE_UPLOAD]
         if app.get("direct_post_audited"):
             scopes.append(SCOPE_PUBLISH)
-        _, challenge = pkce
+        # Login Kit for Desktop: "use hex encoding of SHA256 to generate the code
+        # challenge" (not the base64url form of RFC 7636 that X uses).
+        verifier, _ = pkce
+        challenge = hashlib.sha256(verifier.encode()).hexdigest()
         return AUTHORIZE + "?" + urlencode({
             "client_key": app["client_key"], "scope": ",".join(scopes),
             "response_type": "code", "redirect_uri": redirect, "state": state,
@@ -133,7 +138,10 @@ class TikTok(Adapter):
             raise Transient("TikTok sign-in service is temporarily unavailable.")
         if status != 200 or not data.get("access_token"):
             message = data.get("error_description") or data.get("error") or status
-            raise TokenExpired(f"TikTok refused the sign-in: {transport.redact(message)}")
+            hidden = (app.get("client_secret"), form.get("code"), form.get("refresh_token"),
+                      form.get("code_verifier"))
+            raise TokenExpired(f"TikTok refused the sign-in: "
+                               f"{transport.redact(message, *hidden)}")
         return data
 
     def finish(self, code, redirect, verifier=None, **_):
@@ -181,6 +189,9 @@ class TikTok(Adapter):
                 "can_publish": False, "mode": "draft",
                 "app_configured": bool(app.get("client_key") and app.get("client_secret")),
                 "direct_post": {"enabled": False, "reason": POLICY},
+                "approval": "TikTok grants video.upload (draft upload) only after it approves "
+                            "the Content Posting API for your app. Direct Post (video.publish) "
+                            "also needs TikTok's audit.",
                 "requires": ["TikTok developer app with Login Kit (desktop) and the Content "
                              "Posting API", "video.upload scope (draft upload)",
                              "Audit for public Direct Post (video.publish)"],
@@ -307,6 +318,10 @@ class TikTok(Adapter):
                     if status not in (200, 201, 206):
                         raise PublishError(f"TikTok refused the upload (HTTP {status}).")
             update(remote={**job["remote"], "uploaded": self.clock()})
+            if not direct:
+                return {"state": S.DRAFT_UPLOADED, "check_after": STATUS_POLL,
+                        "detail": "Draft uploaded to TikTok; TikTok is preparing it for "
+                                  "your inbox."}
             return {"state": S.PROCESSING, "check_after": STATUS_POLL,
                     "detail": "TikTok is processing the video"}
         data = self._api("POST", "/v2/post/publish/status/fetch/", token,
@@ -330,11 +345,15 @@ class TikTok(Adapter):
             if not remote.get("inbox_at"):
                 update(remote={**remote, "inbox_at": first})
             if self.clock() - first > INBOX_WATCH_DAYS * 86400:
-                return {"state": S.DRAFT_UPLOADED, "check_after": None,
+                return {"state": S.AWAITING_USER, "check_after": None,
                         "detail": "Draft still waiting in your TikTok inbox; Chopify stopped "
                                   "checking after 7 days."}
-            return {"state": S.DRAFT_UPLOADED, "check_after": INBOX_POLL,
+            return {"state": S.AWAITING_USER, "check_after": INBOX_POLL,
                     "detail": "Open the TikTok app: the draft is in your inbox. Finish "
                               "editing and post it there."}
+        if not direct:
+            return {"state": S.DRAFT_UPLOADED, "check_after": STATUS_POLL,
+                    "detail": "Draft uploaded to TikTok; TikTok is preparing it for "
+                              "your inbox."}
         return {"state": S.PROCESSING, "check_after": STATUS_POLL,
                 "detail": "TikTok is processing the video"}

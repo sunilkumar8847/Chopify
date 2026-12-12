@@ -30,6 +30,7 @@ from pathlib import Path
 
 import projects
 import publish_meta
+import youtube_upload
 
 PLATFORMS = {
     "youtube": {
@@ -57,8 +58,19 @@ PLATFORMS = {
     "tiktok": {
         "name": "TikTok", "mode": "manual",
         "summary": "Ready-to-upload package: caption, hashtags, cover and instructions.",
-        "after": "Manual fallback: a package to upload yourself on TikTok. "
-                 "The draft upload is under Publish.",
+        "after": "Manual export: Chopify does not publish to TikTok. Upload the video "
+                 "yourself in TikTok with the caption from the package.",
+        "how_to": ["On a computer: open https://www.tiktok.com/upload, sign in, choose "
+                   "Select video and pick the video file above.",
+                   "On the phone: copy the video to the phone, open TikTok, tap +, then "
+                   "Upload, and pick it.",
+                   "Paste caption.txt into the description.",
+                   "Choose Who can watch this video, and whether comments, Duet and "
+                   "Stitch are allowed.",
+                   "If the video promotes a brand, product or service, turn on Disclose "
+                   "video content and pick Your brand or Branded content.",
+                   "Check the preview, then tap Post. TikTok may ask you to confirm its "
+                   "music usage terms."],
         "caption_max": 2200, "count": "utf16",
         "rules": ["Caption up to 2,200 UTF-16 units (an emoji counts 2)"],
         "upload_url": "https://www.tiktok.com/upload",
@@ -82,17 +94,13 @@ PLATFORMS = {
 }
 MANUAL = tuple(k for k, v in PLATFORMS.items() if v["mode"] == "manual")
 
-STATUSES = ("not_prepared", "preparing", "ready", "uploading", "published", "failed",
-            "needs_attention")
+STATUSES = ("not_prepared", "preparing", "ready", "queued", "uploading", "stalled", "processing",
+            "published", "rate_limited", "retry_scheduled", "failed", "needs_attention")
 LABELS = {"not_prepared": "Not prepared", "preparing": "Preparing",
-          "ready": "Ready to upload", "uploading": "Uploading",
-          "published": "Published", "failed": "Failed",
-          "needs_attention": "Needs attention"}
-# The existing upload queue's states, as Share Center statuses. Only an
-# upload YouTube accepted ("uploaded", with its video URL) is Published.
-YOUTUBE_STATUS = {"draft": "ready", "queued": "uploading", "uploading": "uploading",
-                  "uploaded": "published", "failed": "failed",
-                  "quota_wait": "needs_attention"}
+          "ready": "Ready to upload", "queued": "Queued", "uploading": "Uploading",
+          "stalled": "No progress", "processing": "Processing", "published": "Published",
+          "rate_limited": "Waiting for the daily limit", "retry_scheduled": "Retry scheduled",
+          "failed": "Failed", "needs_attention": "Needs attention"}
 
 RECORDS = "share.json"
 _lock = threading.Lock()
@@ -390,6 +398,9 @@ def package(path, clip, platform, text):
              f"3. Paste the text from {files['caption'].name}."]
     if "cover" in files:
         steps.append("4. Use cover.png as the cover/thumbnail if you want it.")
+    if spec.get("how_to"):
+        steps.append(f"\nHow to post it on {spec['name']}:\n" +
+                     "\n".join(f"- {line}" for line in spec["how_to"]))
     files["instructions"].write_text(
         f"{spec['name']} - ready to upload\n\nThis is a manual export: Chopify has not "
         "posted it. The package has everything to post it yourself.\n\n" + "\n".join(steps) +
@@ -460,14 +471,16 @@ def public(record):
 def youtube_status(entry):
     if not entry or entry.get("state") == "cancelled":
         return public({"status": "not_prepared", "mode": "api"})
-    status = YOUTUBE_STATUS.get(entry["state"], "needs_attention")
-    if status == "published" and not entry.get("url"):
-        status = "uploading"                        # not confirmed yet
-    return public({"status": status, "mode": "api", "upload_id": entry["id"],
-                   "upload_state": entry["state"], "progress": entry.get("progress"),
-                   "url": entry.get("url") if status == "published" else None,
-                   "error": entry.get("error"), "privacy": (entry.get("metadata") or {})
-                   .get("privacy")})
+    status, label = youtube_upload.stage(entry)
+    shown = {k: entry.get(k) for k in ("progress", "bytes_sent", "size", "last_progress_at",
+                                       "attempts", "next_attempt", "error", "url")}
+    return {**public({"status": status, "mode": "api", "upload_id": entry["id"],
+                      "upload_state": entry["state"], **shown,
+                      "privacy": (entry.get("metadata") or {}).get("privacy"),
+                      "visibility": entry.get("privacy_status"),
+                      "can_retry": entry["state"] in ("failed", "quota_wait", "needs_attention")
+                      or bool(entry["state"] == "queued" and entry.get("next_attempt"))}),
+            "label": label}
 
 
 def clip_status(path, clip, uploads=None, records=None):
@@ -531,10 +544,8 @@ def history(root, uploads=None, limit=200):
     titles = {}
     for entry in (uploads.entries() if uploads else []):
         status = youtube_status(entry)
-        items.append({"platform": "youtube", "project_id": entry.get("project_id"),
-                      "clip": entry.get("name"), "status": status["status"],
-                      "label": status["label"], "url": status.get("url"),
-                      "error": entry.get("error"),
+        items.append({**status, "platform": "youtube", "project_id": entry.get("project_id"),
+                      "clip": entry.get("name"),
                       "title": (entry.get("metadata") or {}).get("title"),
                       "at": entry.get("uploaded_at") or entry.get("updated")
                       or entry.get("created")})

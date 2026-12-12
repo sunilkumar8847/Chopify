@@ -225,7 +225,7 @@ def test_complete_campaign_workflow_survives_a_restart(browser, tmp_path, monkey
         # 15-16. publish to YouTube (simulated Google), URL and time stored
         click(f'[data-pub-youtube="{new_key}"]')
         dialog_ok()
-        browser.wait(f"document.querySelector('[data-pub=\"{new_key}\"]').textContent.includes('Published on YouTube')", timeout=60)
+        browser.wait(f"document.querySelector('[data-pub=\"{new_key}\"]').textContent.includes('On YouTube (private)')", timeout=60)
         record = campaign_publish.entries(cid)[new_key]
         upload = record["publications"][0]
         assert upload["mode"] == "api" and upload["url"].startswith("https://www.youtube.com/shorts/")

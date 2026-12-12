@@ -154,6 +154,9 @@ scheduled Export) calls `Studio.offer_clip` -> `AutoPublisher.offer`, which
 checks consent, score, connected channel and the consent's daily limit,
 renders the templates, cleans them (`publish_meta.clean`) and calls the
 existing `UploadQueue.draft` + `approve(confirm=True)` with `consent_id`.
+Turning it off withdraws every waiting clip that has a `consent_id`; the
+worker also asks for the consent itself before it opens an upload session.
+A clip YouTube may already have is marked `check_only`: looked for, not sent.
 Uploads keep using the resumable videos.insert flow with quota ledger and
 duplicate prevention (SHA-256). OAuth scopes and credentials unchanged.
 Chopify states that age restrictions and made-for-kids reviews are

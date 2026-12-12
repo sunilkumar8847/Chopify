@@ -166,7 +166,9 @@ def project_detail(root, project_id):
 
 def public_upload(entry):
     """Upload entry for the UI: no session URI (it can resume the upload)."""
-    return {k: v for k, v in entry.items() if k not in {"session", "info"}}
+    stage, label = youtube_upload.stage(entry)
+    return {**{k: v for k, v in entry.items() if k not in {"session", "info", "sent"}},
+            "stage": stage, "label": label}
 
 
 def clip_info(path, clip):
@@ -456,9 +458,13 @@ class Studio:
 
     def _offer_project_clips(self, project_id, path):
         """Exported clips go to auto-publish when the project has a consent."""
-        if self.consents.active_for(project_id) is None:
+        try:
+            if self.consents.active_for(project_id) is None:
+                return
+            known = {e["file"] for e in self.uploads.entries()}
+        except ValueError as exc:         # a saved file is in use: the export is still done
+            applog.warning("publish.auto", f"Auto-publish skipped: {exc}", project_id=project_id)
             return
-        known = {e["file"] for e in self.uploads.entries()}
         for clip in sorted((path / "clips").glob("*.mp4")):
             if clip.name.startswith("_") or str(clip.resolve()) in known:
                 continue
@@ -674,7 +680,8 @@ class Studio:
                                 "uploads": settings["uploads_paused"]}},
             "uploads": {"counts": upload_counts,
                         "active": [public_upload(e) for e in uploads
-                                   if e["state"] in ("uploading", "queued", "quota_wait", "failed")],
+                                   if e["state"] in ("uploading", "queued", "quota_wait", "failed",
+                                                     "needs_attention")],
                         "usage": self.uploads.usage()},
             "settings": settings,
             "usage": self.settings.usage(),
@@ -933,30 +940,42 @@ class Studio:
 
     # ---------------------------------------------------------- YouTube
     UPLOAD_JOB = "youtube-uploads"
+    UPLOADS_BUSY_RETRY = 30          # seconds until the queue file is tried again
 
     def kick_uploads(self):
         """Process approved uploads on the upload lane (one at a time)."""
         with self.lock:
-            if self.closing or self.jobs.busy(self.UPLOAD_JOB, "upload"):
+            if self.closing:
+                return
+            if self.jobs.busy(self.UPLOAD_JOB, "upload"):
+                # The running pass may already have taken its last look.
+                self._schedule_uploads()
+                return
+            try:
+                self.uploads.release_interrupted()
+                work = self.uploads.due() or self.uploads.to_verify()
+            except (youtube_upload.UploadError, OSError) as exc:
+                applog.warning("upload.recover", f"The upload queue is tried again soon: {exc}")
+                self._schedule_uploads()
                 return
             if self.settings.get()["uploads_paused"]:
                 return              # resumed from the dashboard
-            if not self.uploads.due():
+            if not work:
                 self._schedule_uploads()
                 return
             self.jobs.submit("upload", self.UPLOAD_JOB, self._run_uploads, kind="upload")
 
     def _run_uploads(self):
         try:
-            self.uploads.process()
-            # Phase 7: confirm every finished upload with videos.list.
-            unverified = [e["id"] for e in self.uploads.entries()
-                          if e["state"] == "uploaded" and not e.get("verified_at")]
-            if unverified:
-                try:
-                    self.uploads.verify_uploaded(unverified)
-                except youtube_upload.UploadError as exc:
-                    applog.warning("upload.verify", f"Upload verification postponed: {exc}")
+            self.uploads.process(
+                stop=lambda: self.closing or self.settings.get()["uploads_paused"])
+            # Phase 7: confirm finished uploads until YouTube has processed them.
+            try:
+                self.uploads.check_processing()
+            except youtube_upload.UploadError as exc:
+                applog.warning("upload.verify", f"Upload verification postponed: {exc}")
+        except youtube_upload.StoreBusy as exc:
+            applog.warning("upload.recover", f"The upload queue is tried again soon: {exc}")
         finally:
             self._schedule_uploads()
             # A finished upload can make its project eligible once YouTube
@@ -964,8 +983,12 @@ class Studio:
             self._schedule_storage(60)
 
     def _schedule_uploads(self):
-        wake = self.uploads.next_wakeup()
         with self.lock:
+            try:
+                wake = self.uploads.next_wakeup()     # inside the lock: a newer timer is kept
+            except (youtube_upload.UploadError, OSError):
+                # Unreadable is not "nothing to do": look again soon.
+                wake = time.time() + self.UPLOADS_BUSY_RETRY
             if self.upload_timer is not None:
                 self.upload_timer.cancel()
                 self.upload_timer = None
@@ -1072,9 +1095,11 @@ class Studio:
 
     def revoke_consent(self, project_id):
         result = self.autopublish.revoke(project_id)
-        self.events.add("upload", f"Auto-publish turned off; {result['withdrawn']} queued "
+        self.events.add("upload", f"Auto-publish turned off; {result['withdrawn']} waiting "
                         "upload(s) withdrawn.", project_id, level="warning")
-        return {**self.consent_state(project_id), "withdrawn": result["withdrawn"]}
+        self.kick_uploads()               # look for the ones YouTube may already have
+        return {**self.consent_state(project_id), "withdrawn": result["withdrawn"],
+                "checking": result["checking"]}
 
     def publish_draft(self, project_id, clip_name, regenerate=False):
         """Upload entry (with AI metadata) for one exported clip. Uploads nothing."""
@@ -1087,7 +1112,8 @@ class Studio:
         settings = self.uploads.settings()
         existing = [e for e in self.uploads.entries()
                     if e["file"] == str(clip) and e["state"] != "cancelled"]
-        if existing and not regenerate and existing[0]["state"] not in ("uploading", "uploaded"):
+        if existing and not regenerate and existing[0]["state"] not in (
+                "uploading", "uploaded", "needs_attention"):
             meta = existing[0]["metadata"]
             outdated = meta.get("policy") not in (None, publish_meta.POLICY)
             # Drafted before the current language policy (an unedited AI draft
@@ -2009,15 +2035,26 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "publishing", "preflight"]:
                 return self.send_json(pub.preflight(body.get("project_id"), body.get("clip"),
                                                     body.get("destinations") or []))
+            if parts == ["api", "publishing", "review"]:
+                return self.send_json(pub.review(body.get("project_id"), body.get("clip"),
+                                                 body.get("destinations") or []))
             if parts == ["api", "publishing", "publish"]:
                 return self.send_json(pub.publish(body.get("project_id"), body.get("clip"),
                                                   body.get("destinations"),
-                                                  confirm=body.get("confirm") is True))
+                                                  confirm=body.get("confirm") is True,
+                                                  review_token=body.get("review_token")))
             if len(parts) == 5 and parts[2] == "jobs" and parts[4] in ("retry", "cancel"):
                 if parts[4] == "retry":
                     return self.send_json(pub.retry(
                         parts[3], confirm_checked=body.get("confirm_checked") is True))
                 return self.send_json(pub.cancel(parts[3]))
+            if len(parts) == 4 and parts[2] == "rizamo" and parts[3] in ("connect", "refresh",
+                                                                         "remove-account"):
+                if parts[3] == "connect":
+                    return self.send_json(pub.rizamo_connect(body.get("network")))
+                if parts[3] == "refresh":
+                    return self.send_json(pub.rizamo_refresh())
+                return self.send_json(pub.rizamo_remove(body.get("id")))
             if len(parts) == 4:
                 platform, action = parts[2], parts[3]
                 if action == "configure":
@@ -2028,6 +2065,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"url": pub.connect(platform)})
                 if action == "token":
                     return self.send_json(pub.use_token(platform, body.get("token")))
+                if action == "code":
+                    return self.send_json(pub.finish_redirect(platform, body.get("url")))
+                if action == "account":
+                    return self.send_json(pub.select_account(platform, body.get("id")))
                 if action == "disconnect":
                     if platform not in publishing_service.ORDER:
                         raise ValueError("Unknown platform.")
@@ -2065,7 +2106,16 @@ class Handler(BaseHTTPRequestHandler):
                                                  confirm=body.get("confirm") is True)
                     app.kick_uploads()
                 elif action == "retry":
-                    result = app.uploads.retry(entry_id)
+                    result = app.uploads.retry(
+                        entry_id, confirm_absent=body.get("confirm_absent") is True)
+                    app.publisher.follow_upload(entry_id)
+                    app.kick_uploads()
+                elif action == "resolve":
+                    video_id = automation.youtube_id(str(body.get("url") or ""))
+                    if not video_id:
+                        raise ValueError("Paste the link of the video on YouTube.")
+                    result = app.uploads.resolve(entry_id, video_id)
+                    app.publisher.follow_upload(entry_id)
                     app.kick_uploads()
                 elif action == "cancel":
                     result = app.uploads.cancel(entry_id)

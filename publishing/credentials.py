@@ -14,7 +14,7 @@ from pathlib import Path
 import youtube_auth
 
 SECRET_KEYS = {"client_secret", "access_token", "refresh_token", "secret_access_key",
-               "app_secret"}
+               "app_secret", "api_key"}
 
 
 def mask(value):

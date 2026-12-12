@@ -31,7 +31,7 @@ import applog
 
 ID = re.compile(r"^[0-9a-f]{12}$")
 NOTE = "REMOVED_PROJECT.txt"
-ACTIVE_UPLOADS = {"queued", "uploading", "quota_wait", "processing"}
+ACTIVE_UPLOADS = {"queued", "uploading", "quota_wait", "processing", "needs_attention"}
 MAX_TITLE = 120
 
 
